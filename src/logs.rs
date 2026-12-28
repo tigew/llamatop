@@ -49,12 +49,12 @@ impl Req {
         rate(self.gen_tok, self.gen_ms).or(self.live_gen_tps)
     }
     pub fn acceptance(&self) -> Option<f64> {
-        (self.drafted > 0).then(|| self.accepted as f64 / self.drafted as f64)
+        (self.drafted > 0).then_some(self.accepted as f64 / self.drafted as f64)
     }
 }
 
 fn rate(tok: u64, ms: f64) -> Option<f64> {
-    (tok > 0 && ms > 0.0).then(|| tok as f64 * 1000.0 / ms)
+    (tok > 0 && ms > 0.0).then_some(tok as f64 * 1000.0 / ms)
 }
 
 #[derive(Clone, Debug, Default)]
