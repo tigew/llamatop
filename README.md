@@ -2,8 +2,6 @@
 
 A terminal dashboard for [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server`: speed, slots, requests, GPU, memory and logs on one screen.
 
-[![CI](https://github.com/tigew/llamatop/actions/workflows/ci.yml/badge.svg)](https://github.com/tigew/llamatop/actions/workflows/ci.yml)
-
 ![The Overview tab: speed charts, GPU and memory, slots and the last requests](docs/overview.png)
 
 - **Nothing to set up.** It finds running servers by itself and reads their address, flags and log from the process.
@@ -14,14 +12,14 @@ A terminal dashboard for [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `l
 
 Linux only. GPU numbers need an NVIDIA card; everything else works without one.
 
-**Ready-made binary** for x86_64 and aarch64 (glibc 2.35 or newer, such as Ubuntu 22.04):
+**Ready-made binary** for x86_64 (glibc 2.28 or newer, such as Debian 10 or Ubuntu 20.04):
 
 ```sh
-curl -L https://github.com/tigew/llamatop/releases/download/v0.1.0/llamatop-v0.1.0-$(uname -m)-unknown-linux-gnu.tar.gz | tar xz
+curl -L https://github.com/tigew/llamatop/releases/download/v0.1.0/llamatop-v0.1.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
 install -Dm755 llamatop-v0.1.0-*/llamatop ~/.local/bin/llamatop
 ```
 
-**From source**, with Rust 1.89 or newer:
+**From source**, with Rust 1.89 or newer and a C compiler:
 
 ```sh
 cargo install --locked --git https://github.com/tigew/llamatop
