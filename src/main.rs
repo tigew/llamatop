@@ -1,0 +1,236 @@
+//! llamatop: a terminal dashboard for llama-server. It only watches: GET requests, /proc, NVML and logs.
+
+#[cfg(not(target_os = "linux"))]
+compile_error!("llamatop reads /proc and /sys, so it only works on Linux");
+
+mod gpu;
+mod logs;
+mod server;
+mod system;
+mod ui;
+
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use server::Server;
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use std::{io, thread};
+use system::{ProcSampler, SysSampler};
+
+const HELP: &str = "\
+llamatop - terminal dashboard for llama-server
+
+Usage: llamatop [OPTIONS] [URL...]
+
+Finds the llama-server processes of this machine by itself, also ones that start later.
+A URL (http://host:port) adds a server that runs somewhere else.
+
+Options:
+  -i, --interval SECONDS   time between two readings (default 1, at least 0.25)
+  -k, --api-key KEY        key for servers that want one (or set LLAMA_API_KEY)
+      --only-urls          do not look for local servers
+      --snapshot [WxH]     print one picture of the screen as text and exit (default 140x45)
+      --tab N              tab to start on, 1 to 4
+  -h, --help               this text
+  -V, --version            version
+";
+
+pub fn now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+#[derive(Default)]
+struct Opts {
+    interval: f64,
+    api_key: Option<String>,
+    only_urls: bool,
+    snapshot: Option<(u16, u16)>,
+    tab: usize,
+    urls: Vec<String>,
+}
+
+fn parse_opts(args: impl Iterator<Item = String>) -> Result<Option<Opts>, String> {
+    let mut o = Opts { interval: 1.0, api_key: std::env::var("LLAMA_API_KEY").ok(), ..Default::default() };
+    let mut it = args.peekable();
+    while let Some(a) = it.next() {
+        let mut val = |name: &str| it.next().ok_or(format!("{name} needs a value"));
+        match a.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return Ok(None);
+            }
+            "-V" | "--version" => {
+                println!("llamatop {}", env!("CARGO_PKG_VERSION"));
+                return Ok(None);
+            }
+            "-i" | "--interval" => {
+                let v: f64 = val("--interval")?.parse().map_err(|_| "--interval needs a number")?;
+                if !(0.25..=3600.0).contains(&v) {
+                    return Err("--interval must be between 0.25 and 3600".into());
+                }
+                o.interval = v;
+            }
+            "-k" | "--api-key" => o.api_key = Some(val("--api-key")?),
+            "--only-urls" => o.only_urls = true,
+            "--tab" => match val("--tab")?.parse() {
+                Ok(n @ 1..=4) => o.tab = n - 1,
+                _ => return Err("--tab must be 1 to 4".into()),
+            },
+            "--snapshot" => {
+                let size = it.peek().and_then(|s| s.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                if size.is_some() {
+                    it.next();
+                }
+                let (w, h): (u16, u16) = size.unwrap_or((140, 45));
+                o.snapshot = Some((w.clamp(20, 500), h.clamp(5, 300)));
+            }
+            _ if a.starts_with('-') => return Err(format!("unknown option {a} (see --help)")),
+            _ => o.urls.push(a),
+        }
+    }
+    Ok(Some(o))
+}
+
+/// Everything that is not tied to one server, plus the list of servers.
+#[derive(Default)]
+pub struct Shared {
+    pub servers: Vec<Arc<Server>>,
+    pub gpus: Vec<gpu::Gpu>,
+    pub gpu_error: Option<String>,
+    pub gpu_hist: VecDeque<f32>,
+    pub sys: system::Sys,
+    /// set when a server appears, so the screen can switch to it
+    pub newest: Option<String>,
+}
+
+fn sampler(shared: Arc<Mutex<Shared>>, api_key: Option<String>, local: bool, interval: Duration) {
+    let gpu = gpu::GpuSampler::new();
+    let mut sys = SysSampler::default();
+    let mut procs: HashMap<String, ProcSampler> = HashMap::new();
+    sys.sample();
+    loop {
+        let t = Instant::now();
+        let found = if local { server::scan() } else { vec![] };
+        let known: Vec<Arc<Server>> = shared.lock().unwrap().servers.clone();
+        for s in known.iter().filter(|s| s.info.pid.is_some()) {
+            let alive = found.iter().any(|&(p, st)| server::key_of(p, st) == s.info.key);
+            if !alive && !s.is_stopped() {
+                s.mark_stopped();
+                procs.remove(&s.info.key);
+                // give the log reader a moment for the last lines
+                let s = s.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_secs(2));
+                    s.stop();
+                });
+            }
+        }
+        for &(pid, st) in &found {
+            if known.iter().any(|s| s.info.key == server::key_of(pid, st)) {
+                continue;
+            }
+            let Some(info) = server::inspect(pid, st, api_key.as_deref()) else { continue };
+            let s = Server::start(info, interval);
+            let mut g = shared.lock().unwrap();
+            // the new server takes the place of a stopped one on the same address
+            g.servers.retain(|o| !(o.info.pid.is_some() && o.info.base == s.info.base && o.is_stopped()));
+            g.newest = Some(s.info.key.clone());
+            g.servers.push(s);
+        }
+        let servers = shared.lock().unwrap().servers.clone();
+        for s in servers.iter().filter(|s| !s.is_stopped()) {
+            s.tick(procs.entry(s.info.key.clone()).or_default(), now());
+        }
+        let (g, sy) = (gpu.sample(), sys.sample());
+        {
+            let mut sh = shared.lock().unwrap();
+            match g {
+                Ok(g) => {
+                    let util = g.iter().map(|g| g.util).max().unwrap_or(0);
+                    server::push(&mut sh.gpu_hist, util as f32);
+                    sh.gpus = g;
+                    sh.gpu_error = None;
+                }
+                Err(e) => sh.gpu_error = Some(e),
+            }
+            sh.sys = sy;
+        }
+        thread::sleep(interval.saturating_sub(t.elapsed()));
+    }
+}
+
+fn main() -> io::Result<()> {
+    let o = match parse_opts(std::env::args().skip(1)) {
+        Ok(Some(o)) => o,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            eprintln!("llamatop: {e}");
+            std::process::exit(2);
+        }
+    };
+    let interval = Duration::from_secs_f64(o.interval);
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    for u in &o.urls {
+        shared.lock().unwrap().servers.push(Server::start(server::remote(u, o.api_key.as_deref()), interval));
+    }
+    {
+        let (s, k, local) = (shared.clone(), o.api_key.clone(), !o.only_urls);
+        thread::spawn(move || sampler(s, k, local, interval));
+    }
+    let mut app = ui::App::new(o.tab, o.interval);
+    let r = match o.snapshot {
+        Some((w, h)) => {
+            thread::sleep(Duration::from_secs(4).max(interval * 3));
+            app.update(&shared);
+            match io::stdout().write_all(ui::to_text(&mut app, w, h).as_bytes()) {
+                // the reader had enough, as in `| head`
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+                r => r,
+            }
+        }
+        None => run(&shared, &mut app),
+    };
+    let servers = shared.lock().unwrap().servers.clone();
+    servers.iter().for_each(|s| s.stop());
+    r
+}
+
+fn run(shared: &Mutex<Shared>, app: &mut ui::App) -> io::Result<()> {
+    let mut term = ratatui::try_init()?;
+    let r = (|| {
+        let mut next = Instant::now();
+        loop {
+            if Instant::now() >= next {
+                app.update(shared);
+                next = Instant::now() + Duration::from_millis(500);
+            }
+            term.draw(|f| ui::draw(f, app))?;
+            if event::poll(next.saturating_duration_since(Instant::now()))? {
+                match event::read()? {
+                    Event::Key(k) if k.kind != KeyEventKind::Release && app.key(k, shared) => {
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })();
+    ratatui::restore();
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options() {
+        let p = |a: &[&str]| parse_opts(a.iter().map(|s| s.to_string()));
+        let o = p(&["--snapshot", "100x30", "-i", "2", "http://a:1"]).unwrap().unwrap();
+        assert_eq!((o.snapshot, o.interval, o.urls.len()), (Some((100, 30)), 2.0, 1));
+        let o = p(&["--snapshot", "http://a:1"]).unwrap().unwrap();
+        assert_eq!((o.snapshot, o.urls.len()), (Some((140, 45)), 1));
+        assert!(p(&["-i", "0"]).is_err() && p(&["--tab", "9"]).is_err() && p(&["--nope"]).is_err() && p(&["-k"]).is_err());
+    }
+}

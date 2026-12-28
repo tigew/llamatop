@@ -1,0 +1,21 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # the oldest supported version is `rust-version` in Cargo.toml
+        rust: [stable, "1.89"]
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component clippy,rustfmt && rustup default ${{ matrix.rust }}
+      - run: cargo test --locked
+      - if: matrix.rust == 'stable'
+        run: cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings

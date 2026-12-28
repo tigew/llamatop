@@ -1,0 +1,22 @@
+[package]
+name = "llamatop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Terminal dashboard for llama-server (llama.cpp): speed, slots, requests, GPU and logs"
+license = "MIT"
+repository = "https://github.com/tigew/llamatop"
+keywords = ["llama-cpp", "llama-server", "llm", "monitoring", "tui"]
+categories = ["command-line-utilities"]
+exclude = ["/.github", "/docs"]
+
+[dependencies]
+libc = "0.2.192"
+nvml-wrapper = "0.13.0"
+ratatui = "0.29"
+serde_json = "1.0.157"
+ureq = "3"
+
+[profile.release]
+lto = "thin"
+strip = true
