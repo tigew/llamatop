@@ -6,6 +6,7 @@
 
 use crate::logs::{LogState, Req};
 use crate::system::{self, Proc, ProcSampler};
+use crate::tap::{Note, Tap};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -84,8 +85,11 @@ pub struct Server {
     pub info: Info,
     pub live: Mutex<Live>,
     pub refresh: AtomicBool,
-    stop: AtomicBool,
+    /// the text that goes through the server
+    pub tap: Mutex<Tap>,
+    pub(crate) stop: AtomicBool,
     journal: Mutex<Option<Child>>,
+    pub(crate) helper: Mutex<Option<Child>>,
 }
 
 /// GET of a path: (status, body)
@@ -98,20 +102,36 @@ enum LogSource {
 }
 
 impl Server {
-    pub fn start(info: Info, interval: Duration) -> Arc<Self> {
+    pub fn start(info: Info, interval: Duration, listen: bool) -> Arc<Self> {
         let live = Live { log: LogState::new(info.start), props: Value::Null, ..Default::default() };
-        let s = Arc::new(Server { info, live: Mutex::new(live), refresh: AtomicBool::new(false), stop: AtomicBool::new(false), journal: Mutex::new(None) });
+        let s = Arc::new(Server {
+            info,
+            live: Mutex::new(live),
+            refresh: AtomicBool::new(false),
+            tap: Mutex::default(),
+            stop: AtomicBool::new(false),
+            journal: Mutex::new(None),
+            helper: Mutex::new(None),
+        });
         let (a, b) = (s.clone(), s.clone());
         thread::spawn(move || a.http_loop(interval));
         thread::spawn(move || b.log_loop());
+        if listen {
+            let c = s.clone();
+            thread::spawn(move || c.listen_loop());
+        } else {
+            s.tap.lock().unwrap().note = Note::Off("Switched off with --no-live.".into());
+        }
         s
     }
 
     pub fn stop(&self) {
         self.stop.store(true, Relaxed);
-        if let Some(mut c) = self.journal.lock().unwrap().take() {
-            let _ = c.kill();
-            let _ = c.wait();
+        for child in [&self.journal, &self.helper] {
+            if let Some(mut c) = child.lock().unwrap().take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         }
     }
 
@@ -710,7 +730,15 @@ mod tests {
     fn a_short_request_reaches_the_charts() {
         let info = Info { start: Some(1000.0), ..Default::default() };
         let live = Live { log: LogState::new(info.start), ..Default::default() };
-        let s = Server { info, live: Mutex::new(live), refresh: false.into(), stop: false.into(), journal: Mutex::new(None) };
+        let s = Server {
+            info,
+            live: Mutex::new(live),
+            refresh: false.into(),
+            stop: false.into(),
+            journal: Mutex::new(None),
+            helper: Mutex::new(None),
+            tap: Mutex::default(),
+        };
         let mut ps = ProcSampler::default();
         // the request in FULL ends at 1000 + 2793.77, which is before the reading at 3794.5
         for t in 0..15 {
@@ -747,7 +775,15 @@ mod tests {
 
     #[test]
     fn slots_are_left_alone_when_idle() {
-        let mk = || Server { info: Info::default(), live: Mutex::new(Live::default()), refresh: false.into(), stop: false.into(), journal: Mutex::new(None) };
+        let mk = || Server {
+            info: Info::default(),
+            live: Mutex::new(Live::default()),
+            refresh: false.into(),
+            stop: false.into(),
+            journal: Mutex::new(None),
+            helper: Mutex::new(None),
+            tap: Mutex::default(),
+        };
         let s = mk();
         assert!(s.should_poll(None, None), "the first look");
         s.live.lock().unwrap().proc = Some(Proc::default());

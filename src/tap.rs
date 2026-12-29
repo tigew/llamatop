@@ -1,0 +1,1146 @@
+//! The text that goes through a server: packets -> TCP streams -> HTTP -> prompt, thinking, answer.
+//!
+//! All of it is a pure function of the packets, which come from the helper llamatop-tap.
+//! Everything here is untrusted and may start in the middle or have holes.
+
+use crate::packet::{self, Segment};
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// a request or answer above this size is not kept
+const MAX_BODY: usize = 96 << 20;
+const MAX_HEAD: usize = 64 << 10;
+/// packets that wait for a missing one: after this many bytes or seconds it counts as lost
+const MAX_HELD: usize = 4 << 20;
+const MAX_WAIT: f64 = 1.0;
+/// finished requests stay for looking back, up to this many and this much text
+const KEEP_DONE: usize = 200;
+const KEEP_TEXT: usize = 8 << 20;
+const MAX_CONNS: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Thinking,
+    Answer,
+    Tool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum End {
+    Running,
+    Done,
+    /// the connection closed before the end
+    Cut,
+    Error(String),
+}
+
+/// One request and what came back.
+#[derive(Clone, Debug)]
+pub struct Talk {
+    pub id: u64,
+    /// the program that asked, from its User-Agent
+    pub from: String,
+    pub start: f64,
+    pub first: Option<f64>,
+    pub end: Option<f64>,
+    pub state: End,
+    /// (role, text), without what an earlier request already had. None if the request was not
+    /// seen or not readable.
+    pub prompt: Option<Arc<Vec<(String, String)>>>,
+    /// messages left out of `prompt` at its start, and their length
+    pub known: (usize, usize),
+    /// one number for each message, the left out ones included
+    keys: Arc<Vec<u64>>,
+    pub streams: bool,
+    pub out: Vec<(Kind, String)>,
+    /// the answer writes its thinking between <think> tags, and that part is open
+    in_think: bool,
+}
+
+/// Whether the traffic can be read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Note {
+    #[default]
+    Starting,
+    On,
+    /// the helper is there but may not read packets yet
+    NeedsGrant(PathBuf),
+    Off(String),
+}
+
+#[derive(Default)]
+pub struct Tap {
+    pub note: Note,
+    pub ports: Vec<u16>,
+    pub talks: VecDeque<Arc<Talk>>,
+    conns: HashMap<(IpAddr, u16), Conn>,
+    next_id: u64,
+}
+
+struct Conn {
+    up: Flow,
+    down: Flow,
+    req: Http,
+    res: Http,
+    talk: Option<u64>,
+    /// the last request seen does not write text (`GET /slots` and so on)
+    skip: bool,
+    last: f64,
+}
+
+impl Conn {
+    fn new(now: f64) -> Self {
+        Conn { up: Flow::default(), down: Flow::default(), req: Http::new(true), res: Http::new(false), talk: None, skip: false, last: now }
+    }
+}
+
+impl Tap {
+    pub fn packet(&mut self, p: &[u8], now: f64) {
+        let Some(s) = packet::parse(p) else { return };
+        let up = self.ports.contains(&s.dst.1);
+        if !up && !self.ports.contains(&s.src.1) {
+            return;
+        }
+        let key = if up { s.src } else { s.dst };
+        if up && s.syn {
+            // the client's port is used again
+            self.close(key, now);
+        }
+        if !self.conns.contains_key(&key) {
+            if s.data.is_empty() && !s.syn {
+                return;
+            }
+            if self.conns.len() >= MAX_CONNS
+                && let Some(old) = self.conns.iter().min_by(|a, b| a.1.last.total_cmp(&b.1.last)).map(|c| *c.0)
+            {
+                self.close(old, now);
+            }
+        }
+        let c = self.conns.entry(key).or_insert_with(|| Conn::new(now));
+        c.last = now;
+        let bits = if up { c.up.push(&s, now) } else { c.down.push(&s, now) };
+        let mut events = vec![];
+        for b in bits {
+            if up {
+                c.req.feed(b, &mut events)
+            } else {
+                c.res.feed(b, &mut events)
+            };
+        }
+        for e in events {
+            self.event(key, up, e, now);
+        }
+        if s.rst || s.fin {
+            if let Some(c) = self.conns.get_mut(&key)
+                && s.fin
+                && !up
+                && c.res.until_close()
+            {
+                let mut events = vec![];
+                c.res.finish(&mut events);
+                events.into_iter().for_each(|e| self.event(key, up, e, now));
+            }
+            self.close(key, now);
+        }
+    }
+
+    /// Nothing more comes on this connection.
+    fn close(&mut self, key: (IpAddr, u16), now: f64) {
+        if let Some(id) = self.conns.remove(&key).and_then(|c| c.talk) {
+            self.end(id, End::Cut, now);
+        }
+    }
+
+    /// The helper stopped or lost its place: what runs now cannot be followed any more.
+    pub fn reset(&mut self, now: f64) {
+        for k in self.conns.keys().copied().collect::<Vec<_>>() {
+            self.close(k, now);
+        }
+    }
+
+    fn end(&mut self, id: u64, state: End, now: f64) {
+        if let Some(t) = self.talks.iter_mut().find(|t| t.id == id && t.state == End::Running) {
+            let t = Arc::make_mut(t);
+            t.state = state;
+            t.end = Some(now);
+        }
+        let mut size: usize = self.talks.iter().map(|t| t.size()).sum();
+        let mut done = self.talks.iter().filter(|t| t.end.is_some()).count();
+        while done > KEEP_DONE || done > 1 && size > KEEP_TEXT {
+            let old = self.talks.iter().position(|t| t.end.is_some()).unwrap();
+            size -= self.talks.remove(old).map_or(0, |t| t.size());
+            done -= 1;
+        }
+    }
+
+    /// A server that starts again on the same address goes on with the text of the one before.
+    pub fn inherit(&mut self, old: &Tap) {
+        self.next_id += old.next_id;
+        for t in old.talks.iter().rev().filter(|t| t.end.is_some()) {
+            self.talks.push_front(t.clone());
+        }
+    }
+
+    fn begin(&mut self, from: String, prompt: Option<Vec<(String, String)>>, streams: bool, now: f64) -> u64 {
+        let mut prompt = prompt;
+        let (mut keys, mut known) = (vec![], (0, 0));
+        if let Some(p) = &mut prompt {
+            keys = p.iter().map(key_of).collect();
+            let n = self.seen_before(p, &keys);
+            known = (n, p.drain(..n).map(|m| m.1.len()).sum());
+        }
+        self.next_id += 1;
+        self.talks.push_back(Arc::new(Talk {
+            id: self.next_id,
+            from,
+            start: now,
+            first: None,
+            end: None,
+            state: End::Running,
+            prompt: prompt.map(Arc::new),
+            streams,
+            out: vec![],
+            in_think: false,
+            known,
+            keys: Arc::new(keys),
+        }));
+        self.next_id
+    }
+
+    /// Programs send the whole conversation each time. This counts the messages at the start that
+    /// an earlier request had, and the answer to it, which is on the screen as its output.
+    fn seen_before(&self, p: &[(String, String)], keys: &[u64]) -> usize {
+        let same = |t: &Talk| t.keys.iter().zip(keys).take_while(|(a, b)| a == b).count();
+        let Some(best) = self.talks.iter().max_by_key(|t| same(t)) else { return 0 };
+        let mut n = same(best);
+        if n > 0 && n == best.keys.len() && !best.out.is_empty() {
+            n += p[n..].iter().take_while(|m| ["assistant", "thinking", "tool call"].contains(&m.0.as_str())).count();
+        }
+        // something new is always shown, also when a request is just sent again
+        n.min(p.len().saturating_sub(1))
+    }
+
+    fn event(&mut self, key: (IpAddr, u16), up: bool, e: Event, now: f64) {
+        let Some(c) = self.conns.get_mut(&key) else { return };
+        match (up, e) {
+            (true, Event::Head(h)) => {
+                c.skip = !h.writes_text();
+                c.req.keep = !c.skip;
+            }
+            (true, Event::End(body)) => {
+                let (skip, from, old) = (c.skip, c.req.head.agent.clone(), c.talk.take());
+                if let Some(id) = old {
+                    self.end(id, End::Cut, now);
+                }
+                if !skip {
+                    let v = body.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+                    let streams = v.as_ref().is_none_or(|v| v["stream"] == true);
+                    let id = self.begin(from, v.as_ref().map(prompt_of), streams, now);
+                    self.conns.get_mut(&key).unwrap().talk = Some(id);
+                }
+            }
+            (false, Event::Head(h)) => c.res.keep = !c.skip && !h.stream,
+            (false, Event::Line(l)) if !c.skip => {
+                let done = l == b"[DONE]";
+                let v: Value = if done { Value::Null } else { serde_json::from_slice(&l).unwrap_or(Value::Null) };
+                let mut parts = vec![];
+                let last = done | output_of(&v, &mut parts);
+                let id = match c.talk {
+                    Some(id) => id,
+                    None if parts.is_empty() => return,
+                    None => {
+                        let id = self.begin(String::new(), None, true, now);
+                        self.conns.get_mut(&key).unwrap().talk = Some(id);
+                        id
+                    }
+                };
+                self.write(id, parts, now);
+                match v["error"]["message"].as_str() {
+                    Some(m) => self.finish(key, End::Error(crate::logs::sanitize(m)), now),
+                    None if last => self.finish(key, End::Done, now),
+                    None => {}
+                }
+            }
+            (false, Event::Hole) => {
+                if let Some(t) = c.talk.and_then(|id| self.talks.iter_mut().find(|t| t.id == id))
+                    && let Some(o) = Arc::make_mut(t).out.last_mut()
+                {
+                    o.1.push_str(" […] ");
+                }
+            }
+            (false, Event::End(body)) => {
+                let Some(id) = c.talk else { return };
+                let ok = c.res.head.status < 400;
+                let v: Value = body.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+                let mut parts = vec![];
+                output_of(&v, &mut parts);
+                self.write(id, parts, now);
+                let msg = v["error"]["message"].as_str().or(v["error"].as_str()).unwrap_or("the server refused the request");
+                self.finish(key, if ok { End::Done } else { End::Error(crate::logs::sanitize(msg)) }, now);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(&mut self, key: (IpAddr, u16), state: End, now: f64) {
+        if let Some(id) = self.conns.get_mut(&key).and_then(|c| c.talk.take()) {
+            self.end(id, state, now);
+        }
+    }
+
+    fn write(&mut self, id: u64, parts: Vec<(Kind, String)>, now: f64) {
+        if parts.is_empty() {
+            return;
+        }
+        let Some(t) = self.talks.iter_mut().find(|t| t.id == id).map(Arc::make_mut) else { return };
+        for (k, s) in parts.into_iter().filter(|p| !p.1.is_empty()) {
+            t.first.get_or_insert(now);
+            t.write(k, &clean(&s));
+        }
+    }
+}
+
+fn key_of(m: &(String, String)) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    m.hash(&mut h);
+    h.finish()
+}
+
+impl Talk {
+    fn size(&self) -> usize {
+        let p: usize = self.prompt.iter().flat_map(|p| p.iter()).map(|p| p.1.len()).sum();
+        p + self.out.iter().map(|o| o.1.len()).sum::<usize>()
+    }
+
+    /// Appends to the last part if it is of the same kind. Thinking that arrives as <think> tags
+    /// inside the answer (servers with `--reasoning-format none`) is told apart here.
+    fn write(&mut self, kind: Kind, s: &str) {
+        let k = if kind == Kind::Answer && self.in_think { Kind::Thinking } else { kind };
+        let fresh = match self.out.last_mut() {
+            Some(l) if l.0 == k => {
+                // no empty lines at the start of a part
+                l.1.push_str(if l.1.is_empty() { s.trim_start_matches('\n') } else { s });
+                false
+            }
+            _ => {
+                self.out.push((k, s.trim_start_matches('\n').to_string()));
+                true
+            }
+        };
+        if kind != Kind::Answer {
+            return;
+        }
+        let first = self.out.len() == 1;
+        let l = self.out.last_mut().unwrap();
+        if !self.in_think && first && l.1.trim_start().starts_with("<think>") {
+            l.0 = Kind::Thinking;
+            l.1 = l.1.trim_start()["<think>".len()..].trim_start_matches('\n').to_string();
+            self.in_think = true;
+        }
+        // some templates put the opening tag into the prompt, so only the closing one is seen
+        if (self.in_think || first)
+            && let Some(at) = l.1.rfind_tag(s.len(), fresh)
+        {
+            let rest = l.1[at + "</think>".len()..].trim_start().to_string();
+            l.0 = Kind::Thinking;
+            l.1.truncate(at);
+            self.in_think = false;
+            self.out.push((Kind::Answer, rest));
+        }
+    }
+}
+
+trait FindTag {
+    fn rfind_tag(&self, new: usize, fresh: bool) -> Option<usize>;
+}
+
+impl FindTag for String {
+    /// Looks for "</think>" where it can be new: in the last `new` bytes and a tag's length before.
+    fn rfind_tag(&self, new: usize, fresh: bool) -> Option<usize> {
+        let mut from = if fresh { 0 } else { self.len().saturating_sub(new + "</think>".len()) };
+        while !self.is_char_boundary(from) {
+            from -= 1;
+        }
+        self[from..].find("</think>").map(|i| from + i)
+    }
+}
+
+/// Untrusted text for the terminal: keeps line breaks, drops escape sequences and control characters.
+fn clean(s: &str) -> String {
+    if !s.contains(|c: char| c.is_control() && c != '\n') {
+        return s.to_string();
+    }
+    s.replace('\t', "    ").split('\n').map(crate::logs::sanitize).collect::<Vec<_>>().join("\n")
+}
+
+// ---------------------------------------------------------------- TCP
+
+enum Bit {
+    Data(Vec<u8>),
+    Lost(u32),
+}
+
+/// One direction of a connection, put in order.
+#[derive(Default)]
+struct Flow {
+    next: Option<u32>,
+    held: Vec<(u32, Vec<u8>)>,
+    since: f64,
+}
+
+impl Flow {
+    fn push(&mut self, s: &Segment, now: f64) -> Vec<Bit> {
+        if s.syn {
+            self.next = Some(s.seq.wrapping_add(1));
+            self.held.clear();
+        }
+        let mut out = vec![];
+        if !s.data.is_empty() && !s.syn {
+            self.next.get_or_insert(s.seq);
+            if self.held.is_empty() {
+                self.since = now;
+            }
+            self.held.push((s.seq, s.data.to_vec()));
+        }
+        // on one machine nothing overtakes, so a missing packet will not come
+        let local = s.src.0.to_canonical() == s.dst.0.to_canonical() || s.src.0.to_canonical().is_loopback();
+        while let Some(next) = self.next {
+            let ahead = |seq: u32| seq.wrapping_sub(next) as i32;
+            let Some(i) = (0..self.held.len()).min_by_key(|&i| ahead(self.held[i].0)) else { break };
+            let gap = ahead(self.held[i].0);
+            if gap > 0 {
+                let full = self.held.iter().map(|h| h.1.len()).sum::<usize>() > MAX_HELD;
+                if !(local || full || s.fin || s.rst || now - self.since > MAX_WAIT) {
+                    break;
+                }
+                out.push(Bit::Lost(gap as u32));
+                self.next = Some(self.held[i].0);
+                continue;
+            }
+            let (_, mut d) = self.held.remove(i);
+            self.since = now;
+            // the start may have come before (sent twice)
+            let old = (-(gap as i64)) as usize;
+            if old < d.len() {
+                d.drain(..old);
+                self.next = Some(next.wrapping_add(d.len() as u32));
+                out.push(Bit::Data(d));
+            }
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------- HTTP/1.1
+
+#[derive(Default, Clone, Debug)]
+struct Head {
+    path: String,
+    post: bool,
+    status: u16,
+    agent: String,
+    length: Option<u64>,
+    chunked: bool,
+    stream: bool,
+}
+
+impl Head {
+    fn parse(raw: &[u8], request: bool) -> Head {
+        let text = String::from_utf8_lossy(raw);
+        let mut lines = text.split("\r\n");
+        let first: Vec<&str> = lines.next().unwrap_or("").split(' ').collect();
+        let word = |i: usize| first.get(i).copied().unwrap_or("");
+        let mut h = Head::default();
+        if request {
+            h.post = word(0) == "POST";
+            h.path = word(1).split('?').next().unwrap_or("").to_string();
+        } else {
+            h.status = word(1).parse().unwrap_or(0);
+        }
+        for (k, v) in lines.filter_map(|l| l.split_once(':')) {
+            let v = v.trim();
+            match k.to_ascii_lowercase().as_str() {
+                "content-length" => h.length = v.parse().ok(),
+                "transfer-encoding" => h.chunked = v.to_ascii_lowercase().contains("chunked"),
+                "content-type" => h.stream = v.to_ascii_lowercase().starts_with("text/event-stream"),
+                "user-agent" => h.agent = crate::logs::sanitize(v).chars().take(40).collect(),
+                _ => {}
+            }
+        }
+        h
+    }
+
+    fn writes_text(&self) -> bool {
+        let ends = ["/completion", "/completions", "/responses", "/messages", "/infill"];
+        self.post && ends.iter().any(|e| self.path.trim_end_matches('/').ends_with(e))
+    }
+}
+
+enum Event {
+    Head(Head),
+    /// one `data:` line of an event stream
+    Line(Vec<u8>),
+    /// a piece of the stream is missing
+    Hole,
+    /// the message is complete; None: too big, incomplete, or not wanted
+    End(Option<Vec<u8>>),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    Head,
+    Length(u64),
+    ChunkSize,
+    Chunk(u64),
+    ChunkEnd,
+    Trailer,
+    UntilClose,
+    /// no idea where we are: joined in the middle, or a piece is missing
+    Lost,
+}
+
+struct Http {
+    request: bool,
+    mode: Mode,
+    head: Head,
+    /// not used yet
+    buf: Vec<u8>,
+    /// keep the body for the end. Set after the head.
+    keep: bool,
+    body: Vec<u8>,
+    whole: bool,
+    line: Vec<u8>,
+    /// ignore everything up to the next line break
+    broken_line: bool,
+}
+
+impl Http {
+    fn new(request: bool) -> Self {
+        Http { request, mode: Mode::Head, head: Head::default(), buf: vec![], keep: true, body: vec![], whole: true, line: vec![], broken_line: false }
+    }
+
+    fn until_close(&self) -> bool {
+        self.mode == Mode::UntilClose
+    }
+
+    fn starts_message(&self, d: &[u8]) -> bool {
+        let words: &[&[u8]] = if self.request { &[b"POST /", b"GET /", b"OPTIONS /", b"DELETE /", b"HEAD /", b"PUT /"] } else { &[b"HTTP/1."] };
+        words.iter().any(|w| d.starts_with(w))
+    }
+
+    fn feed(&mut self, b: Bit, out: &mut Vec<Event>) {
+        let d = match b {
+            Bit::Data(d) => d,
+            Bit::Lost(n) => return self.lost(n as u64, out),
+        };
+        if self.mode == Mode::Lost && self.starts_message(&d) {
+            self.restart();
+        }
+        self.buf.extend(d);
+        while self.step(out) {}
+    }
+
+    fn restart(&mut self) {
+        self.mode = Mode::Head;
+        self.buf.clear();
+        self.line.clear();
+        self.body = vec![];
+        self.whole = true;
+        self.broken_line = false;
+    }
+
+    fn lost(&mut self, n: u64, out: &mut Vec<Event>) {
+        self.whole = false;
+        self.line.clear();
+        self.broken_line = true;
+        out.push(Event::Hole);
+        self.mode = match self.mode {
+            // the hole is inside the body, so the end is still known
+            Mode::Length(left) if n < left => Mode::Length(left - n),
+            Mode::Chunk(left) if n < left => Mode::Chunk(left - n),
+            Mode::UntilClose => Mode::UntilClose,
+            _ => {
+                self.buf.clear();
+                Mode::Lost
+            }
+        };
+    }
+
+    /// Uses up a piece of `buf`; false when it needs more.
+    fn step(&mut self, out: &mut Vec<Event>) -> bool {
+        match self.mode {
+            Mode::Head => {
+                if self.buf.is_empty() {
+                    return false;
+                }
+                if self.buf.len() >= 10 && !self.starts_message(&self.buf) {
+                    self.mode = Mode::Lost;
+                    self.broken_line = true;
+                    return true;
+                }
+                let Some(end) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    if self.buf.len() > MAX_HEAD {
+                        self.mode = Mode::Lost;
+                    }
+                    return false;
+                };
+                let head: Vec<u8> = self.buf.drain(..end + 4).collect();
+                self.head = Head::parse(&head[..end], self.request);
+                if !self.request && (100..200).contains(&self.head.status) {
+                    return true;
+                }
+                self.restart_body();
+                out.push(Event::Head(self.head.clone()));
+                self.mode = match (self.head.chunked, self.head.length) {
+                    (true, _) => Mode::ChunkSize,
+                    (_, Some(n)) => Mode::Length(n),
+                    _ if self.request || [204, 304].contains(&self.head.status) => Mode::Length(0),
+                    _ => Mode::UntilClose,
+                };
+                if self.mode == Mode::Length(0) {
+                    self.finish(out);
+                }
+                true
+            }
+            Mode::Length(left) | Mode::Chunk(left) => {
+                let n = left.min(self.buf.len() as u64);
+                if n == 0 {
+                    return false;
+                }
+                let d: Vec<u8> = self.buf.drain(..n as usize).collect();
+                self.take(&d, out);
+                match self.mode {
+                    Mode::Length(_) if n == left => self.finish(out),
+                    Mode::Length(_) => self.mode = Mode::Length(left - n),
+                    _ if n == left => self.mode = Mode::ChunkEnd,
+                    _ => self.mode = Mode::Chunk(left - n),
+                }
+                true
+            }
+            Mode::ChunkSize | Mode::ChunkEnd | Mode::Trailer => {
+                let Some(end) = self.buf.windows(2).position(|w| w == b"\r\n") else {
+                    if self.buf.len() > MAX_HEAD {
+                        self.mode = Mode::Lost;
+                    }
+                    return false;
+                };
+                let l: Vec<u8> = self.buf.drain(..end + 2).collect();
+                let l = &l[..end];
+                match self.mode {
+                    Mode::ChunkEnd if l.is_empty() => self.mode = Mode::ChunkSize,
+                    Mode::Trailer if l.is_empty() => self.finish(out),
+                    Mode::Trailer => {}
+                    _ => {
+                        let size = std::str::from_utf8(l).ok().and_then(|l| u64::from_str_radix(l.split(';').next()?.trim(), 16).ok());
+                        self.mode = match size.filter(|_| self.mode == Mode::ChunkSize) {
+                            Some(0) => Mode::Trailer,
+                            Some(n) => Mode::Chunk(n),
+                            None => Mode::Lost,
+                        };
+                    }
+                }
+                true
+            }
+            Mode::UntilClose | Mode::Lost => {
+                let d = std::mem::take(&mut self.buf);
+                if self.mode == Mode::UntilClose {
+                    self.take(&d, out);
+                } else if !self.request {
+                    // the sizes of chunks are between the lines and look like nothing
+                    self.lines(&d, out);
+                }
+                false
+            }
+        }
+    }
+
+    fn restart_body(&mut self) {
+        self.body = vec![];
+        self.line.clear();
+        self.whole = true;
+        self.broken_line = false;
+        // until the owner of this says otherwise
+        self.keep = self.request || !self.head.stream;
+    }
+
+    fn take(&mut self, d: &[u8], out: &mut Vec<Event>) {
+        if !self.request && self.head.stream {
+            self.lines(d, out);
+        } else if self.keep && self.body.len() + d.len() <= MAX_BODY {
+            self.body.extend(d);
+        } else {
+            self.whole = false;
+            self.body = vec![];
+            self.keep = false;
+        }
+    }
+
+    fn lines(&mut self, d: &[u8], out: &mut Vec<Event>) {
+        for part in d.split_inclusive(|&b| b == b'\n') {
+            if self.line.len() + part.len() > MAX_BODY {
+                self.broken_line = true;
+                self.line.clear();
+            }
+            if !self.broken_line {
+                self.line.extend(part);
+            }
+            if part.ends_with(b"\n") {
+                let l = std::mem::take(&mut self.line);
+                if !std::mem::take(&mut self.broken_line)
+                    && let Some(l) = l.strip_prefix(b"data:")
+                {
+                    out.push(Event::Line(l.trim_ascii().to_vec()));
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, out: &mut Vec<Event>) {
+        let b = std::mem::take(&mut self.body);
+        out.push(Event::End((self.whole && self.keep).then_some(b)));
+        self.mode = Mode::Head;
+    }
+}
+
+// ---------------------------------------------------------------- what the JSON says
+
+/// The prompt as (role, text), in the order in which the model reads it (tools come first in the
+/// usual templates). Knows the OpenAI chat, completion and responses forms, the Anthropic form and
+/// those of llama-server itself.
+fn prompt_of(v: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    let mut add = |role: &str, text: String| {
+        if !text.is_empty() {
+            out.push((crate::logs::sanitize(role), clean(&text)));
+        }
+    };
+    if let Some(t) = v["tools"].as_array().filter(|t| !t.is_empty()) {
+        add("tools", t.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"));
+    }
+    add("system", text_of(&v["system"]));
+    add("system", text_of(&v["instructions"]));
+    let list = v["messages"].as_array().or(v["input"].as_array());
+    for m in list.into_iter().flatten() {
+        let role = m["role"].as_str().unwrap_or(match m["type"].as_str() {
+            Some("function_call_output") => "tool",
+            _ => "assistant",
+        });
+        add("thinking", text_of(&m["reasoning_content"]));
+        let t = if m["content"].is_null() && m["role"].is_null() { text_of(m) } else { text_of(&m["content"]) };
+        add(role, t);
+        for c in m["tool_calls"].as_array().into_iter().flatten() {
+            add("tool call", text_of(&c["function"]));
+        }
+    }
+    if v["input"].is_string() {
+        add("user", text_of(&v["input"]));
+    }
+    add("before", text_of(&v["input_prefix"]));
+    add("after", text_of(&v["input_suffix"]));
+    add("prompt", text_of(&v["prompt"]));
+    out
+}
+
+fn text_of(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => {
+            // a prompt can be a list of token numbers
+            let n = a.iter().filter(|x| x.is_number()).count();
+            let mut t: Vec<String> = a.iter().map(text_of).filter(|t| !t.is_empty()).collect();
+            if n > 0 {
+                t.push(format!("[{n} tokens, sent as numbers]"));
+            }
+            t.join("\n")
+        }
+        Value::Object(o) => {
+            let kind = v["type"].as_str().unwrap_or("");
+            if kind.contains("image") {
+                return picture_of(v).unwrap_or("[image]".into());
+            }
+            if kind.contains("audio") {
+                return "[audio]".into();
+            }
+            if let Some(name) = v["name"].as_str() {
+                let args = ["arguments", "input"].iter().find_map(|k| o.get(*k));
+                return format!("{name} {}", args.map_or(String::new(), |a| a.as_str().map_or_else(|| a.to_string(), String::from)));
+            }
+            // llama-server: the pictures of a prompt, as plain base64
+            if let Some(m) = v["multimodal_data"].as_array() {
+                let mut t = vec![text_of(&v["prompt_string"])];
+                t.extend(m.iter().filter_map(|m| m.as_str()).map(crate::pics::add));
+                return t.join("\n");
+            }
+            let keys = ["text", "thinking", "content", "output", "summary", "prompt_string", "prompt"];
+            keys.iter().filter_map(|k| o.get(*k)).map(text_of).find(|t| !t.is_empty()).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
+}
+
+/// OpenAI (chat, responses), Anthropic, and the results of MCP tools.
+fn picture_of(v: &Value) -> Option<String> {
+    let url = [&v["image_url"]["url"], &v["image_url"], &v["source"]["url"], &v["url"]];
+    let data = [&v["source"]["data"], &v["data"]];
+    let url = url.iter().find_map(|u| u.as_str()).map(crate::pics::add_url);
+    url.or_else(|| data.iter().find_map(|d| d.as_str()).map(crate::pics::add))
+}
+
+/// New text in one event of a stream, or in a whole answer. True if nothing follows.
+fn output_of(v: &Value, out: &mut Vec<(Kind, String)>) -> bool {
+    let mut add = |k: Kind, t: &Value| {
+        if let Some(t) = t.as_str().filter(|t| !t.is_empty()) {
+            out.push((k, t.to_string()));
+        }
+    };
+    let name = |n: &Value| Value::String(n.as_str().map_or(String::new(), |n| format!("\n{n} ")));
+    // OpenAI chat and completions
+    if let Some(c) = v["choices"].get(0) {
+        for m in [&c["delta"], &c["message"]] {
+            add(Kind::Thinking, if m["reasoning_content"].is_string() { &m["reasoning_content"] } else { &m["reasoning"] });
+            add(Kind::Answer, &m["content"]);
+            for t in m["tool_calls"].as_array().into_iter().flatten() {
+                add(Kind::Tool, &name(&t["function"]["name"]));
+                add(Kind::Tool, &t["function"]["arguments"]);
+            }
+        }
+        add(Kind::Answer, &c["text"]);
+        return false; // [DONE] or the end of the body follows
+    }
+    // OpenAI responses and Anthropic, streamed
+    if let Some(t) = v["type"].as_str() {
+        match t {
+            "response.output_text.delta" => add(Kind::Answer, &v["delta"]),
+            "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => add(Kind::Thinking, &v["delta"]),
+            "response.function_call_arguments.delta" => add(Kind::Tool, &v["delta"]),
+            "response.output_item.added" if v["item"]["type"] == "function_call" => add(Kind::Tool, &name(&v["item"]["name"])),
+            "content_block_start" if v["content_block"]["type"] == "tool_use" => add(Kind::Tool, &name(&v["content_block"]["name"])),
+            "content_block_delta" => {
+                add(Kind::Answer, &v["delta"]["text"]);
+                add(Kind::Thinking, &v["delta"]["thinking"]);
+                add(Kind::Tool, &v["delta"]["partial_json"]);
+            }
+            "message_stop" | "response.completed" | "response.failed" | "response.incomplete" => return true,
+            _ => {}
+        }
+        if t != "message" {
+            return false;
+        }
+    }
+    // the same, in one piece
+    for b in v["content"].as_array().or(v["output"].as_array()).into_iter().flatten() {
+        let k = match b["type"].as_str() {
+            Some("thinking" | "reasoning") => Kind::Thinking,
+            Some("tool_use" | "function_call") => Kind::Tool,
+            _ => Kind::Answer,
+        };
+        add(k, &Value::String(text_of(b)));
+    }
+    // llama-server's own /completion
+    add(Kind::Answer, &v["content"]);
+    v["stop"] == true
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const C: ([u8; 4], u16) = ([127, 0, 0, 1], 5000);
+    const S: ([u8; 4], u16) = ([127, 0, 0, 1], 8080);
+
+    pub fn talk(id: u64, out: Vec<(Kind, String)>, prompt: Vec<(&str, String)>, state: End) -> Arc<Talk> {
+        let end = (state != End::Running).then_some(2.0);
+        let prompt = Some(Arc::new(prompt.into_iter().map(|p| (p.0.to_string(), p.1)).collect()));
+        Arc::new(Talk {
+            id,
+            from: "omp/1".into(),
+            start: 1.0,
+            first: (!out.is_empty()).then_some(1.5),
+            end,
+            state,
+            prompt,
+            streams: true,
+            out,
+            in_think: false,
+            known: (0, 0),
+            keys: Arc::default(),
+        })
+    }
+
+    struct Wire {
+        tap: Tap,
+        up: u32,
+        down: u32,
+        now: f64,
+    }
+
+    impl Wire {
+        fn new() -> Self {
+            Wire { tap: Tap { ports: vec![8080], ..Default::default() }, up: 100, down: u32::MAX - 50, now: 0.0 }
+        }
+        fn ask(&mut self, d: &[u8]) {
+            for p in d.chunks(700) {
+                self.tap.packet(&packet::build(C, S, self.up, 0, p), self.now);
+                self.up = self.up.wrapping_add(p.len() as u32);
+            }
+        }
+        fn answer(&mut self, d: &[u8]) {
+            self.tap.packet(&packet::build(S, C, self.down, 0, d), self.now);
+            self.down = self.down.wrapping_add(d.len() as u32);
+        }
+        fn post(&mut self, path: &str, v: Value) {
+            let b = v.to_string();
+            self.ask(format!("POST {path} HTTP/1.1\r\nHost: x\r\nUser-Agent: omp/18\r\ncontent-length: {}\r\n\r\n{b}", b.len()).as_bytes());
+        }
+        fn sse_head(&mut self) {
+            self.answer(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+        }
+        fn event(&mut self, d: &str) {
+            let e = format!("data: {d}\n\n");
+            self.answer(format!("{:x}\r\n{e}\r\n", e.len()).as_bytes());
+        }
+        fn delta(&mut self, v: Value) {
+            self.event(&json!({"choices": [{"index": 0, "delta": v}]}).to_string());
+        }
+        fn last(&self) -> &Talk {
+            self.tap.talks.back().unwrap()
+        }
+        fn out(&self) -> Vec<(Kind, &str)> {
+            self.last().out.iter().map(|o| (o.0, o.1.as_str())).collect()
+        }
+    }
+
+    fn chat() -> Value {
+        json!({"stream": true, "tools": [{"name": "ls"}], "messages": [
+            {"role": "system", "content": "Be\tbrief\u{1b}[31m."},
+            {"role": "user", "content": [{"type": "text", "text": "hi ".repeat(900)}, {"type": "image_url", "image_url": {"url": "data:..."}}]},
+            {"role": "assistant", "content": null, "tool_calls": [{"function": {"name": "ls", "arguments": "{}"}}]},
+        ]})
+    }
+
+    #[test]
+    fn a_streamed_chat() {
+        let mut w = Wire::new();
+        w.post("/v1/chat/completions", chat());
+        let p = w.last().prompt.clone().unwrap();
+        assert_eq!(p.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["tools", "system", "user", "tool call"]);
+        assert_eq!(p[1].1, "Be    brief.");
+        assert!(p[2].1.rsplit('\n').next().unwrap().starts_with(crate::pics::MARK) && p[3].1 == "ls {}");
+        assert_eq!((w.last().from.as_str(), w.last().first), ("omp/18", None));
+        w.now = 5.0;
+        w.sse_head();
+        w.delta(json!({"role": "assistant", "content": null}));
+        assert_eq!(w.last().first, None);
+        w.delta(json!({"reasoning_content": "Hm"}));
+        w.delta(json!({"reasoning_content": "m"}));
+        w.delta(json!({"content": "Grüße"}));
+        w.delta(json!({"tool_calls": [{"function": {"name": "ls", "arguments": "{\"a\""}}]}));
+        w.delta(json!({"tool_calls": [{"function": {"arguments": ":1}"}}]}));
+        assert_eq!(w.out(), [(Kind::Thinking, "Hmm"), (Kind::Answer, "Grüße"), (Kind::Tool, "ls {\"a\":1}")]);
+        assert_eq!((w.last().first, w.last().state.clone()), (Some(5.0), End::Running));
+        w.event("[DONE]");
+        w.answer(b"0\r\n\r\n");
+        assert_eq!(w.last().state, End::Done);
+        // the same connection is used again, and a GET on it is nobody's business
+        w.ask(b"GET /slots HTTP/1.1\r\n\r\n");
+        w.answer(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]");
+        w.post("/completion", json!({"prompt": "one two"}));
+        assert_eq!((w.tap.talks.len(), w.last().streams), (2, false));
+        let b = r#"{"content":" three","stop":true}"#;
+        w.answer(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{b}", b.len()).as_bytes());
+        assert_eq!((w.out(), w.last().state.clone()), (vec![(Kind::Answer, " three")], End::Done));
+    }
+
+    #[test]
+    fn a_conversation_is_not_repeated() {
+        let mut w = Wire::new();
+        let m = |r: &str, c: &str| json!({"role": r, "content": c});
+        let ask = |l: &[Value]| json!({"stream": true, "messages": l});
+        let mut l = vec![m("system", "s"), m("user", "one")];
+        w.post("/v1/chat/completions", ask(&l));
+        w.sse_head();
+        w.delta(json!({"content": "first"}));
+        w.event("[DONE]");
+        w.answer(b"0\r\n\r\n");
+        l.extend([m("assistant", "first"), m("user", "two")]);
+        w.post("/v1/chat/completions", ask(&l));
+        assert_eq!((w.last().prompt.as_ref().unwrap().to_vec(), w.last().known), (vec![("user".into(), "two".into())], (3, 9)));
+        // sent again: the last message still shows
+        w.post("/v1/chat/completions", ask(&l));
+        assert_eq!((w.last().prompt.as_ref().unwrap().len(), w.last().known.0), (1, 3));
+        // another conversation
+        w.post("/v1/chat/completions", ask(&[m("system", "t"), m("user", "one")]));
+        assert_eq!((w.last().prompt.as_ref().unwrap().len(), w.last().known.0), (2, 0));
+        let mut next = Tap::default();
+        next.inherit(&w.tap);
+        assert_eq!((next.talks.len(), next.begin(String::new(), None, true, 0.0)), (3, 5));
+    }
+
+    #[test]
+    fn pictures_in_all_forms() {
+        let line = crate::pics::add("AAAABBBB");
+        for part in [
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAABBBB"}}),
+            json!({"type": "input_image", "image_url": "data:image/png;base64,AAAABBBB"}),
+            json!({"type": "image", "source": {"type": "base64", "data": "AAAABBBB"}}),
+            json!({"type": "tool_result", "content": [{"type": "image", "data": "AAAABBBB"}]}),
+        ] {
+            let p = prompt_of(&json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "see"}, part]}]}));
+            assert_eq!(p, vec![("user".to_string(), format!("see\n{line}"))]);
+        }
+        let p = prompt_of(&json!({"prompt": {"prompt_string": "see <__media__>", "multimodal_data": ["AAAABBBB"]}}));
+        assert_eq!(p[0].1, format!("see <__media__>\n{line}"));
+        let p = prompt_of(&json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "http://a/b c"}}]}]}));
+        assert_eq!(p[0].1, format!("{}http://a/b%20c", crate::pics::MARK));
+    }
+
+    #[test]
+    fn think_tags() {
+        for opening in ["<think>", ""] {
+            let mut w = Wire::new();
+            w.post("/v1/chat/completions", chat());
+            w.sse_head();
+            for t in [opening, "\nlet me", " see</th", "ink>\n\nIt is", " <think> 4</think>"] {
+                w.delta(json!({"content": t}));
+            }
+            assert_eq!(w.out(), [(Kind::Thinking, "let me see"), (Kind::Answer, "It is <think> 4</think>")], "{opening}");
+        }
+    }
+
+    #[test]
+    fn other_api_forms() {
+        let mut w = Wire::new();
+        w.post(
+            "/v1/messages",
+            json!({"system": [{"type": "text", "text": "S"}], "messages": [{"role": "user", "content": [{"type": "tool_result", "content": "42"}]}]}),
+        );
+        assert_eq!(**w.last().prompt.as_ref().unwrap(), [("system".into(), "S".into()), ("user".into(), "42".into())]);
+        w.sse_head();
+        w.event(r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"a"}}"#);
+        w.event(r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"b"}}"#);
+        w.event(r#"{"type":"message_stop"}"#);
+        assert_eq!((w.out(), w.last().state.clone()), (vec![(Kind::Thinking, "a"), (Kind::Answer, "b")], End::Done));
+        w.answer(b"0\r\n\r\n");
+        w.post("/v1/responses", json!({"instructions": "I", "input": [{"role": "user", "content": [{"type": "input_text", "text": "q"}]}, {"type": "function_call", "name": "f", "arguments": "{}"}, {"type": "function_call_output", "output": "r"}]}));
+        let p: Vec<_> = w.last().prompt.as_ref().unwrap().iter().map(|p| format!("{}:{}", p.0, p.1)).collect();
+        assert_eq!(p, ["system:I", "user:q", "assistant:f {}", "tool:r"]);
+        w.sse_head();
+        w.event(r#"{"type":"response.output_text.delta","delta":"x"}"#);
+        w.event(r#"{"type":"response.completed","response":{}}"#);
+        assert_eq!((w.out(), w.last().state.clone()), (vec![(Kind::Answer, "x")], End::Done));
+        w.answer(b"0\r\n\r\n");
+        w.post("/v1/messages", json!({"messages": []}));
+        let b = r#"{"type":"message","content":[{"type":"thinking","thinking":"t"},{"type":"text","text":"u"}]}"#;
+        w.answer(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{b}", b.len()).as_bytes());
+        assert_eq!(w.out(), [(Kind::Thinking, "t"), (Kind::Answer, "u")]);
+    }
+
+    #[test]
+    fn errors_and_hang_ups() {
+        let mut w = Wire::new();
+        w.post("/v1/chat/completions", chat());
+        let b = r#"{"error":{"message":"too long"}}"#;
+        w.answer(format!("HTTP/1.1 400 Bad\r\nContent-Length: {}\r\n\r\n{b}", b.len()).as_bytes());
+        assert_eq!(w.last().state, End::Error("too long".into()));
+        w.post("/v1/chat/completions", chat());
+        w.sse_head();
+        w.delta(json!({"content": "a"}));
+        w.tap.packet(&packet::build(C, S, w.up, 1, b""), 9.0);
+        assert_eq!((w.last().state.clone(), w.last().end), (End::Cut, Some(9.0)));
+        assert!(w.tap.conns.is_empty());
+        for _ in 0..9 {
+            w.post("/v1/chat/completions", chat());
+        }
+        assert_eq!(w.tap.talks.len(), 11);
+        for _ in 0..KEEP_DONE {
+            w.post("/v1/chat/completions", chat());
+        }
+        assert_eq!(w.tap.talks.len(), KEEP_DONE + 1);
+    }
+
+    #[test]
+    fn joined_in_the_middle() {
+        let mut w = Wire::new();
+        w.answer(b"tail of something\"}\n\n\r\n");
+        w.delta(json!({"content": "and so"}));
+        w.delta(json!({"content": " on"}));
+        assert_eq!((w.out(), w.last().prompt.is_none()), (vec![(Kind::Answer, "and so on")], true));
+        w.event("[DONE]");
+        w.answer(b"0\r\n\r\n");
+        assert_eq!(w.last().state, End::Done);
+        w.post("/v1/chat/completions", chat());
+        w.sse_head();
+        w.delta(json!({"content": "new"}));
+        assert_eq!((w.out(), w.last().prompt.is_some()), (vec![(Kind::Answer, "new")], true));
+    }
+
+    #[test]
+    fn a_lost_packet_leaves_a_mark() {
+        let mut w = Wire::new();
+        w.post("/v1/chat/completions", chat());
+        w.sse_head();
+        w.delta(json!({"content": "a"}));
+        w.down = w.down.wrapping_add(70);
+        w.delta(json!({"content": "b"}));
+        w.delta(json!({"content": "c"}));
+        let o = &w.last().out[0].1;
+        assert!(o.starts_with("a […] ") && o.ends_with('c'), "{o}");
+        w.event("[DONE]");
+        assert_eq!(w.last().state, End::Done);
+    }
+
+    #[test]
+    fn order_of_packets_from_elsewhere() {
+        let far = ([10, 0, 0, 9], 7000);
+        let seg = |seq, d: &'static [u8]| packet::build(far, S, seq, 0, d);
+        let run = |f: &mut Flow, p: &[u8], now| -> String {
+            f.push(&packet::parse(p).unwrap(), now)
+                .iter()
+                .map(|b| if let Bit::Data(d) = b { String::from_utf8_lossy(d).into_owned() } else { "?".into() })
+                .collect()
+        };
+        let mut f = Flow::default();
+        assert_eq!(run(&mut f, &seg(10, b"ab"), 0.0), "ab");
+        assert_eq!(run(&mut f, &seg(14, b"ef"), 0.0), "");
+        assert_eq!(run(&mut f, &seg(10, b"abc"), 0.1), "c"); // sent again, with more
+        assert_eq!(run(&mut f, &seg(13, b"d"), 0.2), "def");
+        assert_eq!(run(&mut f, &seg(20, b"x"), 1.0), "");
+        assert_eq!(run(&mut f, &seg(21, b"y"), 3.0), "?xy");
+    }
+
+    /// Any bytes, cut anywhere: no panic, no endless loop.
+    #[test]
+    fn hostile_bytes() {
+        let mut w = Wire::new();
+        w.post("/v1/chat/completions", chat());
+        w.sse_head();
+        w.delta(json!({"content": "x"}));
+        let mut seed = 1u32;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize % n
+        };
+        let bits: [&[u8]; 9] = [
+            b"HTTP/1.1 200 OK\r\n",
+            b"\r\n\r\n",
+            b"ffffffffffffffff\r\n",
+            b"data: ",
+            b"{\"choices\":[{}]}\n",
+            b"POST /completion HTTP/1.1\r\n",
+            b"\xff\xfe\n",
+            b"Content-Length: 9\r\n",
+            b"Transfer-Encoding: chunked\r\n",
+        ];
+        for _ in 0..20000 {
+            let d: Vec<u8> = (0..1 + rnd(4)).flat_map(|_| bits[rnd(9)].to_vec()).collect();
+            let seq = rnd(3000) as u32;
+            let (a, b) = if rnd(2) == 0 { (C, S) } else { (S, C) };
+            w.tap.packet(&packet::build(a, b, seq, if rnd(50) == 0 { 2 } else { 0 }, &d[..rnd(d.len() + 1)]), 0.0);
+        }
+    }
+}

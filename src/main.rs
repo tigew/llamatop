@@ -1,15 +1,28 @@
-//! llamatop: a terminal dashboard for llama-server. It only watches: GET requests, /proc, NVML and logs.
+//! llamatop: a terminal dashboard for llama-server. It only watches: GET requests, /proc, NVML, logs and
+//! (through its helper llamatop-tap) the network traffic of the server.
 
 #[cfg(not(target_os = "linux"))]
 compile_error!("llamatop reads /proc and /sys, so it only works on Linux");
 
+mod code;
+mod format;
 mod gpu;
+mod guess;
+mod latex;
+mod listen;
+mod live;
 mod logs;
+mod packet;
+mod pics;
 mod server;
+mod sharp;
 mod system;
+mod tap;
 mod ui;
 
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use ratatui::crossterm::{execute, queue};
 use server::Server;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
@@ -31,7 +44,8 @@ Options:
   -k, --api-key KEY        key for servers that want one (or set LLAMA_API_KEY)
       --only-urls          do not look for local servers
       --snapshot [WxH]     print one picture of the screen as text and exit (default 140x45)
-      --tab N              tab to start on, 1 to 4
+      --tab N              tab to start on, 1 to 5
+      --no-live            do not read the text that goes through the servers (the Live tab)
   -h, --help               this text
   -V, --version            version
 ";
@@ -45,6 +59,7 @@ struct Opts {
     interval: f64,
     api_key: Option<String>,
     only_urls: bool,
+    no_live: bool,
     snapshot: Option<(u16, u16)>,
     tab: usize,
     urls: Vec<String>,
@@ -73,9 +88,10 @@ fn parse_opts(args: impl Iterator<Item = String>) -> Result<Option<Opts>, String
             }
             "-k" | "--api-key" => o.api_key = Some(val("--api-key")?),
             "--only-urls" => o.only_urls = true,
+            "--no-live" => o.no_live = true,
             "--tab" => match val("--tab")?.parse() {
-                Ok(n @ 1..=4) => o.tab = n - 1,
-                _ => return Err("--tab must be 1 to 4".into()),
+                Ok(n @ 1..=5) => o.tab = n - 1,
+                _ => return Err("--tab must be 1 to 5".into()),
             },
             "--snapshot" => {
                 let size = it.peek().and_then(|s| s.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
@@ -104,7 +120,7 @@ pub struct Shared {
     pub newest: Option<String>,
 }
 
-fn sampler(shared: Arc<Mutex<Shared>>, api_key: Option<String>, local: bool, interval: Duration) {
+fn sampler(shared: Arc<Mutex<Shared>>, api_key: Option<String>, local: bool, live: bool, interval: Duration) {
     let gpu = gpu::GpuSampler::new();
     let mut sys = SysSampler::default();
     let mut procs: HashMap<String, ProcSampler> = HashMap::new();
@@ -131,9 +147,12 @@ fn sampler(shared: Arc<Mutex<Shared>>, api_key: Option<String>, local: bool, int
                 continue;
             }
             let Some(info) = server::inspect(pid, st, api_key.as_deref()) else { continue };
-            let s = Server::start(info, interval);
+            let s = Server::start(info, interval, live);
             let mut g = shared.lock().unwrap();
             // the new server takes the place of a stopped one on the same address
+            if let Some(o) = g.servers.iter().find(|o| o.info.pid.is_some() && o.info.base == s.info.base && o.is_stopped()) {
+                s.tap.lock().unwrap().inherit(&o.tap.lock().unwrap());
+            }
             g.servers.retain(|o| !(o.info.pid.is_some() && o.info.base == s.info.base && o.is_stopped()));
             g.newest = Some(s.info.key.clone());
             g.servers.push(s);
@@ -172,17 +191,18 @@ fn main() -> io::Result<()> {
     let interval = Duration::from_secs_f64(o.interval);
     let shared = Arc::new(Mutex::new(Shared::default()));
     for u in &o.urls {
-        shared.lock().unwrap().servers.push(Server::start(server::remote(u, o.api_key.as_deref()), interval));
+        shared.lock().unwrap().servers.push(Server::start(server::remote(u, o.api_key.as_deref()), interval, !o.no_live));
     }
     {
-        let (s, k, local) = (shared.clone(), o.api_key.clone(), !o.only_urls);
-        thread::spawn(move || sampler(s, k, local, interval));
+        let (s, k, local, live) = (shared.clone(), o.api_key.clone(), !o.only_urls, !o.no_live);
+        thread::spawn(move || sampler(s, k, local, live, interval));
     }
     let mut app = ui::App::new(o.tab, o.interval);
     let r = match o.snapshot {
         Some((w, h)) => {
             thread::sleep(Duration::from_secs(4).max(interval * 3));
             app.update(&shared);
+            app.update_live(&shared);
             match io::stdout().write_all(ui::to_text(&mut app, w, h).as_bytes()) {
                 // the reader had enough, as in `| head`
                 Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
@@ -198,6 +218,9 @@ fn main() -> io::Result<()> {
 
 fn run(shared: &Mutex<Shared>, app: &mut ui::App) -> io::Result<()> {
     let mut term = ratatui::try_init()?;
+    app.set_sharp(sharp::supported());
+    let mut sharp = sharp::Sharp::default();
+    let mut size = term.size()?;
     let r = (|| {
         let mut next = Instant::now();
         loop {
@@ -205,8 +228,18 @@ fn run(shared: &Mutex<Shared>, app: &mut ui::App) -> io::Result<()> {
                 app.update(shared);
                 next = Instant::now() + Duration::from_millis(500);
             }
-            term.draw(|f| ui::draw(f, app))?;
-            if event::poll(next.saturating_duration_since(Instant::now()))? {
+            app.update_live(shared);
+            // text and pictures move together, where the terminal can do that
+            queue!(io::stdout(), BeginSynchronizedUpdate)?;
+            let area = term.draw(|f| ui::draw(f, app))?.area.as_size();
+            sharp.show(&mut io::stdout().lock(), app.pictures(), size != area)?;
+            size = area;
+            execute!(io::stdout(), EndSynchronizedUpdate)?;
+            let mut wait = next.saturating_duration_since(Instant::now());
+            if app.is_live() {
+                wait = wait.min(Duration::from_millis(50));
+            }
+            if event::poll(wait)? {
                 match event::read()? {
                     Event::Key(k) if k.kind != KeyEventKind::Release && app.key(k, shared) => {
                         return Ok(());
@@ -216,6 +249,7 @@ fn run(shared: &Mutex<Shared>, app: &mut ui::App) -> io::Result<()> {
             }
         }
     })();
+    let _ = sharp.clear(&mut io::stdout());
     ratatui::restore();
     r
 }

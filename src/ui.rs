@@ -2,24 +2,27 @@
 
 use crate::Shared;
 use crate::gpu::Gpu;
+use crate::live::{Feed, Move};
 use crate::logs::{Line as LogLine, Req, Totals};
 use crate::server::{self, Health, Info, Slot};
 use crate::system::{Proc, Sys};
+use crate::tap::{Note, Talk};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
 
-const GEN: Color = Color::Cyan;
-const PROMPT: Color = Color::Magenta;
-const DIM: Color = Color::DarkGray;
-const OK: Color = Color::Green;
-const WARN: Color = Color::Yellow;
-const BAD: Color = Color::Red;
-const TABS: [&str; 4] = ["Overview", "Requests", "Log", "Config"];
+pub const GEN: Color = Color::Cyan;
+pub const PROMPT: Color = Color::Magenta;
+pub const DIM: Color = Color::DarkGray;
+pub const OK: Color = Color::Green;
+pub const WARN: Color = Color::Yellow;
+pub const BAD: Color = Color::Red;
+const TABS: [&str; 5] = ["Overview", "Requests", "Log", "Config", "Live"];
+const LIVE: usize = 4;
 /// seconds of history in one column of the charts, times the interval
 const ZOOM: [usize; 5] = [1, 5, 15, 60, 120];
 
@@ -44,6 +47,8 @@ struct ServerView {
     proc: Option<Proc>,
     gen_hist: VecDeque<f32>,
     prompt_hist: VecDeque<f32>,
+    note: Note,
+    talks: Vec<Arc<Talk>>,
 }
 
 #[derive(Default)]
@@ -60,7 +65,12 @@ pub struct App {
     view: View,
     selected: Option<String>,
     tab: usize,
-    scroll: [usize; 4],
+    scroll: [usize; 5],
+    /// lines of the list on the screen, from the last drawing
+    page: usize,
+    /// first key of a pair such as `gg`
+    first: Option<char>,
+    feed: Feed,
     zoom: usize,
     interval: f64,
     paused: bool,
@@ -68,15 +78,31 @@ pub struct App {
     problems_only: bool,
     search: String,
     typing: bool,
+    /// the terminal shows real pictures
+    sharp: bool,
+    /// size of a character in pixels
+    cell: Option<(u16, u16)>,
 }
 
 impl App {
+    pub fn set_sharp(&mut self, sharp: bool) {
+        self.sharp = sharp;
+    }
+
+    /// Where the pictures belong, after a drawing.
+    pub fn pictures(&mut self) -> Vec<crate::sharp::Spot> {
+        std::mem::take(&mut self.feed.spots)
+    }
+
     pub fn new(tab: usize, interval: f64) -> Self {
         App {
             view: View::default(),
             selected: None,
             tab,
-            scroll: [0; 4],
+            scroll: [0; 5],
+            page: 15,
+            first: None,
+            feed: Feed::default(),
             zoom: 0,
             interval,
             paused: false,
@@ -84,10 +110,15 @@ impl App {
             problems_only: false,
             search: String::new(),
             typing: false,
+            sharp: false,
+            cell: None,
         }
     }
 
     pub fn update(&mut self, shared: &Mutex<Shared>) {
+        let size = ratatui::crossterm::terminal::window_size().ok();
+        self.cell =
+            size.filter(|s| s.width >= s.columns && s.height >= s.rows && s.columns > 0 && s.rows > 0).map(|s| (s.width / s.columns, s.height / s.rows));
         if self.paused {
             return;
         }
@@ -125,6 +156,8 @@ impl App {
                     proc: l.proc.clone(),
                     gen_hist: l.gen_hist.clone(),
                     prompt_hist: l.prompt_hist.clone(),
+                    note: Note::default(),
+                    talks: vec![],
                 }
             })
             .collect();
@@ -134,26 +167,50 @@ impl App {
         }
     }
 
+    pub fn is_live(&self) -> bool {
+        self.tab == LIVE && !self.paused
+    }
+
+    /// Only the text of the selected server, and only while it is on the screen: this runs often.
+    pub fn update_live(&mut self, shared: &Mutex<Shared>) {
+        let Some(i) = self.index().filter(|_| self.is_live()) else { return };
+        let servers = shared.lock().unwrap().servers.clone();
+        if let Some(s) = servers.iter().find(|s| Some(&s.info.key) == self.selected.as_ref()) {
+            let t = s.tap.lock().unwrap();
+            let v = &mut self.view.servers[i];
+            v.note = t.note.clone();
+            v.talks = t.talks.iter().cloned().collect();
+            drop(t);
+            self.view.now = crate::now();
+            self.feed.advance(&v.talks, read_part(v), std::time::Instant::now());
+        }
+    }
+
     fn index(&self) -> Option<usize> {
         self.view.servers.iter().position(|s| Some(&s.info.key) == self.selected.as_ref())
     }
 
     /// Returns true to quit.
     pub fn key(&mut self, k: KeyEvent, shared: &Mutex<Shared>) -> bool {
-        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && k.code == KeyCode::Char('c') {
             return true;
         }
         if self.typing {
+            let search = if self.tab == LIVE { &mut self.feed.search } else { &mut self.search };
             match k.code {
-                KeyCode::Enter => self.typing = false,
+                KeyCode::Enter => {
+                    self.typing = false;
+                    self.go(Move::Match(1));
+                }
                 KeyCode::Esc => {
                     self.typing = false;
-                    self.search.clear();
+                    search.clear();
                 }
                 KeyCode::Backspace => {
-                    self.search.pop();
+                    search.pop();
                 }
-                KeyCode::Char(c) => self.search.push(c),
+                KeyCode::Char(c) if !ctrl => search.push(c),
                 _ => {}
             }
             return false;
@@ -162,24 +219,58 @@ impl App {
             self.help = false;
             return k.code == KeyCode::Char('q');
         }
-        let page = 15;
+        let first = self.first.take();
+        if first.is_some() && k.code == KeyCode::Esc {
+            return false;
+        }
+        if let Some(m) = motion(first, k.code, ctrl) {
+            self.go(m);
+            return false;
+        }
+        let tabs = TABS.len();
+        match (first, k.code) {
+            // other keys with Ctrl mean nothing here
+            _ if ctrl => return false,
+            (Some('g'), KeyCode::Char('t')) => self.tab = (self.tab + 1) % tabs,
+            (Some('g'), KeyCode::Char('T')) => self.tab = (self.tab + tabs - 1) % tabs,
+            (_, KeyCode::Char(c @ ('g' | '[' | ']'))) => self.first = Some(c),
+            _ if self.tab == LIVE && self.feed.key(k.code) => {}
+            (_, code) => return self.command(code, shared),
+        }
+        false
+    }
+
+    fn go(&mut self, m: Move) {
+        if self.tab == LIVE {
+            if let Some(i) = self.index() {
+                self.feed.go(m, &self.view.servers[i].talks);
+            }
+            return;
+        }
+        let page = self.page as isize;
         let s = &mut self.scroll[self.tab];
-        match k.code {
+        *s = match m {
+            Move::Line(n) => s.saturating_add_signed(n),
+            Move::Half(n) => s.saturating_add_signed(n * (page / 2).max(1)),
+            Move::Page(n) => s.saturating_add_signed(n * (page - 2).max(1)),
+            Move::Top => 0,
+            Move::Bottom => usize::MAX / 2,
+            Move::Part(_) | Move::Request(_) | Move::Match(_) => return,
+        };
+    }
+
+    fn command(&mut self, code: KeyCode, shared: &Mutex<Shared>) -> bool {
+        match code {
             KeyCode::Char('q') => return true,
+            KeyCode::Esc if self.tab == LIVE => self.feed.stop_search(),
             KeyCode::Esc => {
                 self.search.clear();
                 self.problems_only = false;
             }
-            KeyCode::Char('?' | 'h') => self.help = true,
-            KeyCode::Char(c @ '1'..='4') => self.tab = c as usize - '1' as usize,
-            KeyCode::Tab => self.tab = (self.tab + 1) % 4,
-            KeyCode::BackTab => self.tab = (self.tab + 3) % 4,
-            KeyCode::Up => *s = s.saturating_sub(1),
-            KeyCode::Down => *s += 1,
-            KeyCode::PageUp => *s = s.saturating_sub(page),
-            KeyCode::PageDown => *s += page,
-            KeyCode::Home => *s = 0,
-            KeyCode::End => *s = usize::MAX / 2,
+            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char(c @ '1'..='5') => self.tab = c as usize - '1' as usize,
+            KeyCode::Tab => self.tab = (self.tab + 1) % TABS.len(),
+            KeyCode::BackTab => self.tab = (self.tab + TABS.len() - 1) % TABS.len(),
             KeyCode::Char(' ' | 'p') => self.paused = !self.paused,
             KeyCode::Char('z') => self.zoom = (self.zoom + 1) % ZOOM.len(),
             KeyCode::Char('e') => {
@@ -188,26 +279,65 @@ impl App {
                 self.scroll[2] = 0;
             }
             KeyCode::Char('/') => {
-                self.tab = 2;
-                self.scroll[2] = 0;
+                if self.tab != LIVE {
+                    self.tab = 2;
+                    self.scroll[2] = 0;
+                }
+                self.feed.stop_search();
                 self.typing = true;
             }
             KeyCode::Char('r') => {
                 let sh = shared.lock().unwrap();
                 sh.servers.iter().for_each(|s| s.refresh.store(true, Relaxed));
             }
-            KeyCode::Left | KeyCode::Right => {
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
                 let n = self.view.servers.len();
                 if let Some(i) = self.index().filter(|_| n > 1) {
-                    let j = if k.code == KeyCode::Right { (i + 1) % n } else { (i + n - 1) % n };
+                    let right = matches!(code, KeyCode::Right | KeyCode::Char('l'));
+                    let j = if right { (i + 1) % n } else { (i + n - 1) % n };
                     self.selected = Some(self.view.servers[j].info.key.clone());
-                    self.scroll = [0; 4];
+                    self.scroll = [0; 5];
+                    self.feed = Feed::default();
                 }
             }
             _ => {}
         }
         false
     }
+}
+
+/// The keys that move through a text, those of vim and the usual ones. `first` is the key before, of a pair.
+fn motion(first: Option<char>, code: KeyCode, ctrl: bool) -> Option<Move> {
+    let c = match code {
+        KeyCode::Up => return Some(Move::Line(-1)),
+        KeyCode::Down => return Some(Move::Line(1)),
+        KeyCode::PageUp => return Some(Move::Page(-1)),
+        KeyCode::PageDown => return Some(Move::Page(1)),
+        KeyCode::Home => return Some(Move::Top),
+        KeyCode::End => return Some(Move::Bottom),
+        KeyCode::Char(c) => c,
+        _ => return None,
+    };
+    Some(match (first, ctrl, c) {
+        (_, true, 'e') => Move::Line(1),
+        (_, true, 'y') => Move::Line(-1),
+        (_, true, 'd') => Move::Half(1),
+        (_, true, 'u') => Move::Half(-1),
+        (_, true, 'f') => Move::Page(1),
+        (_, true, 'b') => Move::Page(-1),
+        (_, true, _) => return None,
+        (Some('g'), _, 'g') => Move::Top,
+        (Some('['), _, '[') => Move::Request(-1),
+        (Some(']'), _, ']') => Move::Request(1),
+        (_, _, 'j') => Move::Line(1),
+        (_, _, 'k') => Move::Line(-1),
+        (_, _, 'G') => Move::Bottom,
+        (_, _, '{') => Move::Part(-1),
+        (_, _, '}') => Move::Part(1),
+        (_, _, 'n') => Move::Match(1),
+        (_, _, 'N') => Move::Match(-1),
+        _ => return None,
+    })
 }
 
 /// The screen as plain text, for --snapshot and the tests.
@@ -226,6 +356,7 @@ pub fn to_text(app: &mut App, w: u16, h: u16) -> String {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
+    app.feed.spots.clear();
     let idx = app.index();
     let alerts = idx.map_or(vec![], |i| alerts(&app.view, &app.view.servers[i]));
     let n_alerts = (alerts.len() as u16).min(3);
@@ -243,7 +374,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             0 => draw_overview(f, body, app, i),
             1 => draw_requests(f, body, app, i),
             2 => draw_log(f, body, app, i),
-            _ => draw_config(f, body, app, i),
+            3 => draw_config(f, body, app, i),
+            _ => {
+                let s = &app.view.servers[i];
+                (app.feed.sharp, app.feed.cell) = (app.sharp, app.cell);
+                app.feed.draw(f, body, &s.note, &s.talks, app.view.now);
+            }
         },
     }
     let lines: Vec<Line> = alerts.iter().take(3).map(|(c, t)| Line::from(vec![" ▲ ".fg(*c).bold(), Span::raw(t.clone()).fg(*c)])).collect();
@@ -251,6 +387,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_foot(f, foot, app);
     if app.help {
         draw_help(f, area);
+        // they would lie on top of it
+        app.feed.spots.clear();
     }
 }
 
@@ -320,22 +458,44 @@ fn draw_head(f: &mut Frame, a: Rect, app: &App, idx: Option<usize>) {
     f.render_widget(Paragraph::new(lines), a);
 }
 
+/// How far the prompt is read, 0 to 1. Only known if it is clear which slot has this request.
+fn read_part(s: &ServerView) -> Option<f64> {
+    let reading = s.talks.iter().filter(|t| t.end.is_none() && t.first.is_none()).count();
+    let mut with = s.active.iter().filter(|r| r.progress.is_some_and(|p| p < 1.0));
+    match (reading, with.next(), with.next()) {
+        (1, Some(r), None) => r.progress,
+        _ => None,
+    }
+}
+
 fn draw_foot(f: &mut Frame, a: Rect, app: &App) {
     let l = if app.typing {
-        Line::from(vec![" search: ".fg(WARN), app.search.clone().into(), "█".fg(WARN), "   Enter keep  Esc clear".fg(DIM)])
+        Line::from(vec![
+            " search: ".fg(WARN),
+            (if app.tab == LIVE { &app.feed.search } else { &app.search }).clone().into(),
+            "█".fg(WARN),
+            "   Enter keep  Esc clear".fg(DIM),
+        ])
     } else {
         let mut v = vec![];
         for (k, t) in [
             ("q", "quit"),
-            ("1-4", "tab"),
-            ("←→", "server"),
-            ("↑↓", "scroll"),
+            ("1-5", "tab"),
+            ("hl", "server"),
+            ("jk", "scroll"),
             ("space", "pause"),
             ("z", "zoom"),
-            ("/", "search log"),
+            ("/", if app.tab == LIVE { "search" } else { "search log" }),
             ("e", "problems"),
+            ("f", "raw text"),
+            ("i", "web pictures"),
             ("?", "help"),
         ] {
+            // only where it does something
+            let live = app.tab == LIVE;
+            if ["f", "i"].contains(&k) && !live || ["z", "e"].contains(&k) && live {
+                continue;
+            }
             v.push(format!(" {k}").bold());
             v.push(format!(" {t} ").fg(DIM));
         }
@@ -346,27 +506,35 @@ fn draw_foot(f: &mut Frame, a: Rect, app: &App) {
 
 fn draw_help(f: &mut Frame, area: Rect) {
     let rows = [
-        ("1-4, Tab", "switch the tab"),
-        ("← →", "switch the server"),
-        ("↑ ↓ PgUp PgDn Home End", "scroll"),
+        ("1-5, Tab, gt gT", "switch the tab"),
+        ("h l, ← →", "switch the server"),
+        ("j k, ↑ ↓, ^e ^y", "scroll by a line"),
+        ("^d ^u", "scroll by half a page"),
+        ("^f ^b, PgDn PgUp", "scroll by a page"),
+        ("gg G, Home End", "first, last (live: G follows again)"),
+        ("{ }", "live: message, thinking, answer before, after"),
+        ("[[ ]]", "live: request before, after"),
+        ("/ n N", "live: search, next and previous match"),
         ("z", "seconds per column in the charts"),
         ("space", "hold the screen still"),
+        ("f", "live: formatted or raw text"),
+        ("i", "live: load pictures from the web"),
         ("e", "log: warnings and errors only"),
         ("/", "log: search, Esc clears"),
         ("r", "read the slots now"),
         ("q", "quit"),
     ];
-    let mut t: Vec<Line> = rows.iter().map(|(k, d)| Line::from(vec![format!(" {k:<24}").bold(), (*d).into()])).collect();
+    let mut t: Vec<Line> = rows.iter().map(|(k, d)| Line::from(vec![format!(" {k:<18}").bold(), (*d).into()])).collect();
     t.push("".into());
     t.push(" It only watches. Slots are read while the server".fg(DIM).into());
     t.push(" works: on an idle one that would hold off sleep.".fg(DIM).into());
-    let (w, h) = (62.min(area.width), (t.len() as u16 + 2).min(area.height));
+    let (w, h) = (68.min(area.width), (t.len() as u16 + 2).min(area.height));
     let r = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
     f.render_widget(Clear, r);
     f.render_widget(Paragraph::new(t).block(panel("Keys")), r);
 }
 
-fn panel<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
+pub fn panel<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
     let mut t: Line = title.into();
     t.spans.insert(0, " ".into());
     t.spans.push(" ".into());
@@ -759,6 +927,7 @@ fn draw_requests(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
 
     let n = s.active.len() + s.done.len();
     let vis = body.height.saturating_sub(3) as usize;
+    app.page = vis;
     app.scroll[1] = app.scroll[1].min(n.saturating_sub(vis));
     let from = app.scroll[1];
     let b = panel(vec!["Requests".bold(), position(from, vis, n)]);
@@ -786,6 +955,7 @@ fn draw_log(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
         .filter(|l| q.is_empty() || l.text.to_lowercase().contains(&q))
         .collect();
     let vis = a.height.saturating_sub(2) as usize;
+    app.page = vis;
     app.scroll[2] = app.scroll[2].min(lines.len().saturating_sub(vis));
     let from = app.scroll[2];
     let mut t = vec![
@@ -872,6 +1042,7 @@ fn draw_config(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
         }
     }
     let vis = a.height.saturating_sub(2) as usize;
+    app.page = vis;
     let draw = |f: &mut Frame, r: Rect, t: &str, l: Vec<Line<'static>>, from: usize| {
         let from = from.min(l.len().saturating_sub(vis));
         let title = vec![t.to_string().bold(), position(from, vis, l.len())];
@@ -979,7 +1150,7 @@ fn speed(v: f64) -> String {
     if v >= 100.0 { format!("{v:.0}") } else { format!("{v:.1}") }
 }
 
-fn count(n: u64) -> String {
+pub fn count(n: u64) -> String {
     match n {
         0..=9999 => n.to_string(),
         10_000..=999_949 => format!("{:.1}k", n as f64 / 1e3),
@@ -1002,7 +1173,7 @@ fn of(a: u64, b: u64) -> String {
     format!("{:.1}/{:.1} GiB", a as f64 / 1073741824.0, b as f64 / 1073741824.0)
 }
 
-fn dur(s: f64) -> String {
+pub fn dur(s: f64) -> String {
     let s = s.max(0.0);
     let n = s as u64;
     match n {
@@ -1015,7 +1186,7 @@ fn dur(s: f64) -> String {
 }
 
 /// Local time of day.
-fn clock(t: f64) -> String {
+pub fn clock(t: f64) -> String {
     let t = t as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
@@ -1066,6 +1237,8 @@ mod tests {
             proc: Some(Proc::default()),
             gen_hist: (0..300).map(|x| x as f32).collect(),
             prompt_hist: VecDeque::new(),
+            note: Note::On,
+            talks: vec![],
         };
         let mut a = App::new(0, 1.0);
         a.view = View {
@@ -1080,12 +1253,12 @@ mod tests {
 
     #[test]
     fn every_tab_at_every_size() {
-        for tab in 0..4 {
+        for tab in 0..TABS.len() {
             for w in [1, 5, 20, 60, 99, 100, 119, 120, 200] {
                 for h in [1, 2, 4, 8, 15, 24, 50] {
                     let mut a = app();
                     a.tab = tab;
-                    a.scroll = [usize::MAX / 2; 4];
+                    a.scroll = [usize::MAX / 2; 5];
                     to_text(&mut a, w, h);
                     a.help = true;
                     a.view.servers.clear();
@@ -1140,5 +1313,81 @@ mod tests {
         assert_eq!((dur(5.0), dur(0.41), dur(75.0), dur(90000.0)), ("5s".into(), "0.4s".into(), "1m15s".into(), "1d01h".into()));
         assert_eq!((count(999), count(140_032), count(1_048_576)), ("999".into(), "140.0k".into(), "1.05M".into()));
         assert_eq!(short_model("qwen4-35b-a3b"), "qwen4-35b-a3b");
+    }
+
+    fn press(a: &mut App, keys: &str) -> bool {
+        let sh = Mutex::new(Shared::default());
+        let mut quit = false;
+        let mut ctrl = false;
+        for c in keys.chars() {
+            if c == '^' {
+                ctrl = true;
+                continue;
+            }
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                '\x1b' => KeyCode::Esc,
+                c => KeyCode::Char(c),
+            };
+            quit |= a.key(KeyEvent::new(code, if ctrl { KeyModifiers::CONTROL } else { KeyModifiers::NONE }), &sh);
+            ctrl = false;
+        }
+        quit
+    }
+
+    #[test]
+    fn vim_keys() {
+        let mut a = app();
+        press(&mut a, "gt");
+        assert_eq!(a.tab, 1);
+        press(&mut a, "gTgT");
+        assert_eq!(a.tab, 4);
+        press(&mut a, "3");
+        (a.page, a.scroll[2]) = (20, 0);
+        for (keys, at) in [
+            ("jjj", 3),
+            ("k", 2),
+            ("^d", 12),
+            ("^u^u", 0),
+            ("^f", 18),
+            ("^e^e^y", 19),
+            ("^b", 1),
+            ("G", usize::MAX / 2),
+            ("gg", 0),
+            // a pair that is none: the second key counts, and Esc takes the first back
+            ("gj", 1),
+            ("g\x1bg", 1),
+            ("g", 0),
+            ("{}[[]]nN^z^r", 0),
+        ] {
+            assert!(!press(&mut a, keys));
+            assert_eq!(a.scroll[2], at, "{keys}");
+        }
+        assert_eq!((a.tab, a.zoom), (2, 0));
+        // while a search is typed they are letters
+        press(&mut a, "/jgG\n");
+        assert_eq!((a.search.as_str(), a.typing), ("jgG", false));
+        assert!(press(&mut a, "q"));
+    }
+
+    #[test]
+    fn h_and_l_switch_the_server() {
+        let mut a = app();
+        let mut other = app().view.servers.remove(0);
+        other.info.key = "k2".into();
+        a.view.servers.push(other);
+        press(&mut a, "l");
+        assert_eq!(a.selected.as_deref(), Some("k2"));
+        press(&mut a, "h");
+        assert_eq!((a.selected.as_deref(), a.help), (Some("k"), false));
+    }
+
+    #[test]
+    fn the_live_tab_has_its_own_search() {
+        let mut a = app();
+        press(&mut a, "5/bad\n");
+        assert_eq!((a.tab, a.feed.search.as_str(), a.search.as_str()), (4, "bad", ""));
+        press(&mut a, "\x1b");
+        assert_eq!(a.feed.search, "");
     }
 }

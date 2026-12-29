@@ -6,6 +6,7 @@ A terminal dashboard for [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `l
 
 - **Nothing to set up.** It finds running servers by itself and reads their address, flags and log from the process.
 - **It only watches.** Only GET requests are sent, and an idle server is left alone so that it can go to sleep.
+- **The text itself.** What a server reads, thinks and writes right now, without a server setting or a slowdown (needs a permission once).
 - **Every request.** Tokens, cache hits, wait, speed, draft acceptance and result, taken from the server log.
 
 ## Install
@@ -15,8 +16,8 @@ Linux only. GPU numbers need an NVIDIA card; everything else works without one.
 **Ready-made binary** for x86_64 (glibc 2.28 or newer, such as Debian 10 or Ubuntu 20.04):
 
 ```sh
-curl -L https://github.com/tigew/llamatop/releases/download/v0.1.0/llamatop-v0.1.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
-install -Dm755 llamatop-v0.1.0-*/llamatop ~/.local/bin/llamatop
+curl -L https://github.com/tigew/llamatop/releases/download/v0.2.0/llamatop-v0.2.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
+install -Dm755 -t ~/.local/bin llamatop-v0.2.0-*/llamatop llamatop-v0.2.0-*/llamatop-tap
 ```
 
 **From source**, with Rust 1.89 or newer and a C compiler:
@@ -41,19 +42,56 @@ llamatop --help                   # all options
 | 2 Requests | every request in the log, with totals |
 | 3 Log | the live server log, `e` for problems only, `/` to search |
 | 4 Config | flags, environment, sampling defaults (API keys and tokens are hidden) |
+| 5 Live | the prompt, the thinking and the answer as text, while they happen |
 
 | Key | |
 |---|---|
-| `1`-`4`, `Tab` | switch the tab |
-| `←` `→` | switch the server |
-| `↑` `↓` `PgUp` `PgDn` `Home` `End` | scroll |
+| `1`-`5`, `Tab`, `gt` `gT` | switch the tab |
+| `h` `l`, `←` `→` | switch the server |
+| `j` `k`, `↑` `↓`, `Ctrl-e` `Ctrl-y` | scroll by a line |
+| `Ctrl-d` `Ctrl-u` | scroll by half a page |
+| `Ctrl-f` `Ctrl-b`, `PgDn` `PgUp` | scroll by a page |
+| `gg` `G`, `Home` `End` | go to the first or last line (on the Live tab `G` follows the text again) |
+| `{` `}` | Live tab: the message, thinking or answer before or after |
+| `[[` `]]` | Live tab: the request before or after |
+| `/`, then `n` `N` | Live tab: search, next and previous match; elsewhere: show only the log lines with this text |
+| `Esc` | end the search |
 | `z` | seconds per column in the charts |
 | `space` | hold the screen still |
+| `f` | Live tab: formatted or raw text |
+| `i` | Live tab: load pictures from the web, until you quit |
 | `r` | read the slots now |
 | `?` | help |
 | `q` | quit |
 
 ![The Requests tab: totals and a table of every request](docs/requests.png)
+
+## The Live tab
+
+The text comes from the network traffic between the server and the programs that use it. The server does not notice, which is
+the point: `LLAMA_SERVER_SLOTS_DEBUG` would give the text too, but the server has to prepare it between two tokens.
+
+Reading traffic needs a permission, so a small separate program does it, `llamatop-tap`. Put it next to `llamatop` and run once,
+and again after each update of it:
+
+```sh
+sudo setcap cap_net_raw=ep ~/.local/bin/llamatop-tap    # or ~/.cargo/bin/llamatop-tap
+```
+
+Any program you run can start the helper, so it is limited: it takes the process id of a llama-server that you own, passes on only
+the packets of that server's own address, and gives up the permission once its socket is open. The text stays in memory.
+
+- Only for servers on this machine that you own, and only plain HTTP.
+- A request that began before llamatop did is shown from that moment on, without its prompt.
+- The place in the prompt is an estimate, and only shown if one prompt is read at a time and the log is in reach.
+- An answer that is not streamed shows up when it is finished.
+- Markdown is formatted: headings, lists, tables, quotes and links, code in colour for the common languages, LaTeX math as Unicode
+  (`x²`, `∑ᵢ₌₁ⁿ`). Tool calls are laid out as fields, with the code in them in colour. `f` shows the raw text.
+- Pictures are shown: those sent to the model, and those a text links to by a full path. They are sharp in terminals with the kitty
+  graphics protocol (Konsole, kitty, Ghostty) and made of coloured blocks elsewhere, also in tmux. Pictures on the web are only loaded
+  after you press `i`, because an address written by a model can carry data out.
+- The text is one long scroll. A request that repeats an earlier conversation adds only its new messages. A long block runs by at a
+  speed the eye can follow; `↑` looks back at it, up to 200 requests or 8 MB of text.
 
 ## Where the data comes from
 
@@ -62,6 +100,7 @@ llamatop --help                   # all options
   A server that writes to a terminal or a pipe has no request list; start it with `--log-file`.
 - **Slots**: `GET /slots`.
 - **Totals since the start**: `GET /metrics`, only if the server runs with `--metrics`.
+- **Live text**: the network traffic of the server, through `llamatop-tap`.
 - **GPU**: NVML, the library behind `nvidia-smi`.
 
 A server given by URL shows its speed and slots, but no request list and no hardware: the hardware panel is always this machine.
