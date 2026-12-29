@@ -16,8 +16,8 @@ Linux only. GPU numbers need an NVIDIA card; everything else works without one.
 **Ready-made binary** for x86_64 (glibc 2.28 or newer, such as Debian 10 or Ubuntu 20.04):
 
 ```sh
-curl -L https://github.com/tigew/llamatop/releases/download/v0.2.0/llamatop-v0.2.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
-install -Dm755 -t ~/.local/bin llamatop-v0.2.0-*/llamatop llamatop-v0.2.0-*/llamatop-tap
+curl -L https://github.com/tigew/llamatop/releases/download/v0.3.0/llamatop-v0.3.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
+install -Dm755 -t ~/.local/bin llamatop-v0.3.0-*/llamatop llamatop-v0.3.0-*/llamatop-tap
 ```
 
 **From source**, with Rust 1.89 or newer and a C compiler:
@@ -56,13 +56,20 @@ llamatop --help                   # all options
 | `[[` `]]` | Live tab: the request before or after |
 | `/`, then `n` `N` | Live tab: search, next and previous match; elsewhere: show only the log lines with this text |
 | `Esc` | end the search |
+| `H` `L`, `0` `$` | Live and Log tab: sideways, to the start, to the end of long lines |
 | `z` | seconds per column in the charts |
 | `space` | hold the screen still |
-| `f` | Live tab: formatted or raw text |
+| `f` | Live tab: formatted or plain text |
 | `i` | Live tab: load pictures from the web, until you quit |
+| `o` | Live tab: show or hide the outline |
+| `w` | Live tab: wrap long lines of code |
+| `m` | give the mouse to the terminal and back, to select text |
 | `r` | read the slots now |
 | `?` | help |
 | `q` | quit |
+
+**Mouse:** the wheel scrolls, and on the lower border it goes sideways. Pull at the text to move it any way. Tabs, servers, scroll bars, the outline
+and the keys in the last line can be clicked. To select text, hold `Shift` in most terminals, press `m`, or start with `--no-mouse`.
 
 ![The Requests tab: totals and a table of every request](docs/requests.png)
 
@@ -87,8 +94,14 @@ the packets of that server's own address, and gives up the permission once its s
 - A request that began before llamatop did is shown from that moment on, without its prompt.
 - The place in the prompt is an estimate, and only shown if one prompt is read at a time and the log is in reach.
 - An answer that is not streamed shows up when it is finished.
+- Each part has its own colour at the edge, and its words, lines and time. The outline at the side lists all of them, and the scroll
+  bar shows where they are, with `┤` for a new request, `◆` for a match of the search and `✖` for an error.
+- The marks of chat templates become the headings of parts, in prompts of the plain completion API and in answers where the server
+  let them through: `<|im_start|>`, `<|channel|>`, `<｜Assistant｜>`, `[INST]`, `<start_of_turn>`, `<think>` and so on. It knows the
+  templates of Qwen, Llama, Mistral, Gemma, DeepSeek, gpt-oss, GLM, Kimi, MiniMax, Phi, Granite, Command, Hunyuan and most others that
+  come with llama.cpp. An unknown `<|mark|>` stays in the text, in grey.
 - Markdown is formatted: headings, lists, tables, quotes and links, code in colour for the common languages, LaTeX math as Unicode
-  (`x²`, `∑ᵢ₌₁ⁿ`). Tool calls are laid out as fields, with the code in them in colour. `f` shows the raw text.
+  (`x²`, `∑ᵢ₌₁ⁿ`). Tool calls are laid out as fields, with the code in them in colour. `f` shows the text without this.
 - Pictures are shown: those sent to the model, and those a text links to by a full path. They are sharp in terminals with the kitty
   graphics protocol (Konsole, kitty, Ghostty) and made of coloured blocks elsewhere, also in tmux. Pictures on the web are only loaded
   after you press `i`, because an address written by a model can carry data out.

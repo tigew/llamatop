@@ -23,6 +23,8 @@ const LONG_LINE: usize = 20_000;
 const REACH: usize = 2000;
 /// a longer tool call is shown as it is
 const LONG_CALL: usize = 300_000;
+/// a line of code up to this width is not wrapped, but can be scrolled sideways
+const WIDE: usize = 500;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
@@ -65,6 +67,8 @@ pub struct Row {
     pub at: usize,
     pieces: Vec<Piece>,
     pub pic: Option<Strip>,
+    /// It moves sideways, behind this many pieces that stay.
+    pub slides: Option<usize>,
 }
 
 /// One row of a picture that takes `cols` x `rows` on the screen.
@@ -83,27 +87,55 @@ pub struct Room {
     pub w: usize,
     pub rows: usize,
     pub cell: (u16, u16),
+    /// long lines of code are wrapped
+    pub wrap: bool,
 }
 
 impl Default for Room {
     fn default() -> Self {
-        Room { w: 80, rows: 20, cell: (8, 16) }
+        Room { w: 80, rows: 20, cell: (8, 16), wrap: true }
     }
 }
 
 impl Row {
-    /// The row as it looks when the text is shown up to byte `upto`.
-    pub fn line(&self, text: &str, upto: usize, base: Style) -> Line<'static> {
-        let shown = self.pieces.iter().filter(|p| p.a < upto || p.a == p.b && p.a <= upto).map(|p| {
+    pub fn width(&self, text: &str) -> usize {
+        width(text, &self.pieces)
+    }
+
+    /// The row as it looks when the text is shown up to byte `upto`, without its first `x` columns if it slides.
+    pub fn line(&self, text: &str, upto: usize, base: Style, x: usize) -> Line<'static> {
+        let mut skip = if self.slides.is_some() { x } else { 0 };
+        let shown = self.pieces.iter().enumerate().filter(|(_, p)| p.a < upto || p.a == p.b && p.a <= upto).map(|(i, p)| {
             let s = p.text(text);
             let mut n = if p.b <= upto { s.len() } else { (upto - p.a).min(s.len()) };
             while !s.is_char_boundary(n) {
                 n -= 1;
             }
-            Span::styled(s[..n].to_string(), base.patch(p.st))
+            let s = if self.slides.is_some_and(|k| i >= k) { cut(&s[..n], &mut skip) } else { s[..n].to_string() };
+            Span::styled(s, base.patch(p.st))
         });
         Line::from(shown.collect::<Vec<_>>())
     }
+}
+
+/// Leaves out the first `skip` columns, and counts them off.
+fn cut(s: &str, skip: &mut usize) -> String {
+    if *skip == 0 {
+        return s.to_string();
+    }
+    for (i, c) in s.char_indices() {
+        let w = c.width().unwrap_or(0);
+        if *skip == 0 {
+            return s[i..].to_string();
+        }
+        if w > *skip {
+            // half of a wide character is left
+            let half = " ".repeat(w - std::mem::take(skip));
+            return half + &s[i + c.len_utf8()..];
+        }
+        *skip -= w;
+    }
+    String::new()
 }
 
 impl Piece {
@@ -129,6 +161,7 @@ enum Block {
         indent: usize,
         lang: Option<&'static Lang>,
         open: Open,
+        lines: usize,
     },
     /// code without marks around it
     Loose {
@@ -195,7 +228,7 @@ impl Formatter {
         self.seen = text.len();
         self.rows.truncate(self.kept);
         match self.mode {
-            Mode::Call if text.len() <= LONG_CALL => self.rows = call(text, self.w),
+            Mode::Call if text.len() <= LONG_CALL => self.rows = call(text, self.room),
             Mode::Code(l) => self.lines(text, growing, code::find(l)),
             _ => self.lines(text, growing, None),
         }
@@ -204,7 +237,7 @@ impl Formatter {
     fn lines(&mut self, text: &str, growing: bool, lang: Option<&'static Lang>) {
         let mut block = self.block.clone();
         if let (Mode::Code(_), Block::Text) = (self.mode, &block) {
-            block = Block::Fence { mark: '\0', len: 0, indent: 0, lang, open: Open::No };
+            block = Block::Fence { mark: '\0', len: 0, indent: 0, lang, open: Open::No, lines: 0 };
         }
         // once something is not final, nothing after it is
         let mut firm = true;
@@ -221,7 +254,7 @@ impl Formatter {
             }
             if let Some(key) = line.strip_prefix(MARK) {
                 if self.mode == Mode::Raw {
-                    self.rows.push(Row { at, pieces: vec![Piece::own(at, to, "[image]", Style::new())], pic: None });
+                    self.rows.push(Row { at, pieces: vec![Piece::own(at, to, "[image]", Style::new())], pic: None, slides: None });
                 } else {
                     self.picture(key, at, to);
                 }
@@ -264,7 +297,7 @@ impl Formatter {
             let named = before_path(text, a).or_else(|| guess::lang(&text[a..end]));
             self.say_lang("┌─", named, a, a);
             let lang = named.map(|n| n.0);
-            *block = Block::Fence { mark: '`', len: 3, indent: 0, lang, open: lang.map_or(Open::No, |l| l.opening(&text[a..end])) };
+            *block = Block::Fence { mark: '`', len: 3, indent: 0, lang, open: lang.map_or(Open::No, |l| l.opening(&text[a..end])), lines: 0 };
             return true;
         }
         match block {
@@ -287,7 +320,7 @@ impl Formatter {
             Block::Fence { len, .. } if *len > 0 && !self.growing && self.last_fence < a && blank(before) && guess::line(s) == Looks::Prose => {
                 let rest = || text[a..].lines().filter(|l| !l.trim().is_empty());
                 if rest().take(5).count() < 5 && rest().all(|l| guess::line(l) == Looks::Prose) {
-                    self.rows.push(Row { at: a, pieces: vec![Piece::own(a, a, "└─ (not closed)", DIM)], pic: None });
+                    self.rows.push(Row { at: a, pieces: vec![Piece::own(a, a, "└─ (not closed)", DIM)], pic: None, slides: None });
                     *block = Block::Text;
                 }
                 true
@@ -318,7 +351,7 @@ impl Formatter {
             None => line.to_string(),
         };
         let s: String = s.chars().take(self.w).collect();
-        self.rows.push(Row { at: a, pieces: vec![Piece::own(a, b, s, DIM)], pic: None });
+        self.rows.push(Row { at: a, pieces: vec![Piece::own(a, b, s, DIM)], pic: None, slides: None });
     }
 
     /// A line of code. `front` goes before it.
@@ -338,7 +371,7 @@ impl Formatter {
             None => vec![Piece::src(from, b, Style::new())],
         };
         tabs(text, &mut p);
-        self.rows.extend(flow(text, p, front, front, self.w, false, a));
+        self.rows.extend(code_rows(text, p, front, self.room, a));
     }
 
     fn line(&mut self, text: &str, a: usize, b: usize, block: &mut Block, open_end: bool) {
@@ -346,12 +379,12 @@ impl Formatter {
         let t = s.trim();
         let lead = s.len() - s.trim_start().len();
         match block {
-            Block::Fence { mark, len, indent, lang, open } => {
+            Block::Fence { mark, len, indent, lang, open, lines } => {
                 let ticks = t.chars().take_while(|c| *c == *mark).count();
                 if *len > 0 && ticks >= *len {
                     let name = t[ticks..].trim();
                     if name.is_empty() || !is_name(name) {
-                        self.rows.push(Row { at: a, pieces: vec![Piece::own(a, b, format!("└─ {name}").trim_end(), DIM)], pic: None });
+                        self.rows.push(Row { at: a, pieces: vec![Piece::own(a, b, ending(*lines, name, self.w), DIM)], pic: None, slides: None });
                         *block = Block::Text;
                         return;
                     }
@@ -366,10 +399,11 @@ impl Formatter {
                 if *len > 0 && !open_end && t.len() > *len && t.ends_with("```") && *mark == '`' && t.matches("```").count() == 1 {
                     let end = a + s.trim_end().len() - 3;
                     self.code(text, a, from, end.max(from), *lang, open, &[Piece::own(a, a, "│ ", DIM)]);
-                    self.rows.push(Row { at: end.max(a), pieces: vec![Piece::own(end, b, "└─", DIM)], pic: None });
+                    self.rows.push(Row { at: end.max(a), pieces: vec![Piece::own(end, b, ending(*lines + 1, "", self.w), DIM)], pic: None, slides: None });
                     *block = Block::Text;
                     return;
                 }
+                *lines += 1;
                 let bar: &[Piece] = if *len > 0 { &[Piece::own(a, a, "│ ", DIM)] } else { &[] };
                 self.code(text, a, from, b, *lang, open, bar);
             }
@@ -380,7 +414,7 @@ impl Formatter {
                     let after = &after[..fences(after).next().map_or(after.len(), |f| f.0)];
                     if ticks == t.len() && guess::share(after).is_none_or(|c| c < 0.5) && !self.growing {
                         // the end of a block whose start is missing
-                        self.rows.push(Row { at: a, pieces: vec![Piece::own(a, b, "└─", DIM)], pic: None });
+                        self.rows.push(Row { at: a, pieces: vec![Piece::own(a, b, "└─", DIM)], pic: None, slides: None });
                         *block = Block::Text;
                         return;
                     }
@@ -406,7 +440,7 @@ impl Formatter {
                 let len = t.chars().take_while(|c| *c == mark).count();
                 if (mark == '`' || mark == '~') && len >= 3 && !(mark == '`' && t[len..].contains('`')) {
                     let name = t[len..].trim();
-                    let head = Row { at: a, pieces: vec![Piece::own(a, b, format!("┌─ {name}"), DIM)], pic: None };
+                    let head = Row { at: a, pieces: vec![Piece::own(a, b, format!("┌─ {name}"), DIM)], pic: None, slides: None };
                     if !name.is_empty() {
                         self.rows.push(head);
                     }
@@ -423,7 +457,7 @@ impl Formatter {
                             } else {
                                 code::find(n)
                             };
-                            Block::Fence { mark, len, indent: lead, lang, open: lang.map_or(Open::No, |l| l.opening(body)) }
+                            Block::Fence { mark, len, indent: lead, lang, open: lang.map_or(Open::No, |l| l.opening(body)), lines: 0 }
                         }
                     };
                     return;
@@ -463,7 +497,7 @@ impl Formatter {
                 let links = if open_end { vec![] } else { links(s) };
                 if links.iter().any(|l| l.starts_with("data:")) {
                     // nobody wants to read that
-                    self.rows.push(Row { at: a, pieces: vec![Piece::own(a, b, "[image]", DIM)], pic: None });
+                    self.rows.push(Row { at: a, pieces: vec![Piece::own(a, b, "[image]", DIM)], pic: None, slides: None });
                 } else {
                     self.rows.extend(text_line(text, a, b, self.w, open_end));
                 }
@@ -495,7 +529,7 @@ impl Formatter {
         let (cols, rows) = fit(p.size, self.room);
         for row in 0..rows {
             let at = a + (b - a) * row as usize / rows as usize;
-            self.rows.push(Row { at, pieces: vec![], pic: Some(Strip { pic: p.clone(), row, cols, rows }) });
+            self.rows.push(Row { at, pieces: vec![], pic: Some(Strip { pic: p.clone(), row, cols, rows }), slides: None });
         }
     }
 
@@ -509,6 +543,16 @@ impl Formatter {
         let pad = [Piece::own(a, a, "    ", Style::new())];
         self.rows.extend(flow(text, p, &pad, &pad, self.w, true, a));
     }
+}
+
+/// The last row of a block of code.
+fn ending(lines: usize, name: &str, w: usize) -> String {
+    let n = match lines {
+        0 => String::new(),
+        1 => "1 line".into(),
+        n => format!("{n} lines"),
+    };
+    format!("└─ {n} {name}").trim_end().chars().take(w).collect()
 }
 
 /// The lines with ``` marks: (place, name).
@@ -611,7 +655,7 @@ fn links(s: &str) -> Vec<&str> {
 }
 
 fn plain(text: &str, a: usize, b: usize, w: usize) -> Vec<Row> {
-    let row = |r: (usize, usize)| Row { at: a + r.0, pieces: vec![Piece::src(a + r.0, a + r.1, Style::new())], pic: None };
+    let row = |r: (usize, usize)| Row { at: a + r.0, pieces: vec![Piece::src(a + r.0, a + r.1, Style::new())], pic: None, slides: None };
     wrap(&text[a..b], w).into_iter().map(row).collect()
 }
 
@@ -656,6 +700,15 @@ fn width(text: &str, p: &[Piece]) -> usize {
     p.iter().map(|p| p.text(text).width()).sum()
 }
 
+/// The rows of a line of code: one that slides, or several if it is very long.
+fn code_rows(text: &str, p: Vec<Piece>, front: &[Piece], r: Room, at: usize) -> Vec<Row> {
+    if r.wrap || width(text, &p) > WIDE {
+        return flow(text, p, front, front, r.w.max(1), false, at);
+    }
+    let pieces = front.iter().cloned().chain(p).collect();
+    vec![Row { at, pieces, pic: None, slides: Some(front.len()) }]
+}
+
 /// Puts pieces on rows of width `w`, with something in front of the first row and of the others.
 fn flow(text: &str, p: Vec<Piece>, first: &[Piece], rest: &[Piece], w: usize, words: bool, at: usize) -> Vec<Row> {
     // no room for what goes in front: leave it out
@@ -687,7 +740,7 @@ fn flow(text: &str, p: Vec<Piece>, first: &[Piece], rest: &[Piece], w: usize, wo
         }
         let start = if out.is_empty() { at } else { pieces.get(fixed).map_or(at, |p| p.a).max(out.last().unwrap().at) };
         pieces[..fixed].iter_mut().for_each(|p| (p.a, p.b) = (start, start));
-        out.push(Row { at: start, pieces, pic: None });
+        out.push(Row { at: start, pieces, pic: None, slides: None });
     }
     out
 }
@@ -720,7 +773,7 @@ fn text_line(text: &str, a: usize, b: usize, w: usize, open: bool) -> Vec<Row> {
     // a rule
     let marks: String = t.chars().filter(|c| *c != ' ').collect();
     if marks.len() >= 3 && ["-", "*", "_"].iter().any(|m| marks.trim_matches(m.chars().next().unwrap()).is_empty()) {
-        return vec![Row { at: a, pieces: vec![own(a, b, "─".repeat(w), DIM)], pic: None }];
+        return vec![Row { at: a, pieces: vec![own(a, b, "─".repeat(w), DIM)], pic: None, slides: None }];
     }
     // a heading
     let level = t.bytes().take_while(|&c| c == b'#').count();
@@ -749,7 +802,7 @@ fn text_line(text: &str, a: usize, b: usize, w: usize, open: bool) -> Vec<Row> {
         let note = [("NOTE", Color::Blue), ("TIP", Color::Green), ("IMPORTANT", Color::Magenta), ("WARNING", Color::Yellow), ("CAUTION", Color::Red)];
         if let Some(n) = note.iter().find(|n| text[at..b].trim() == format!("[!{}]", n.0)) {
             front.push(own(at, b, n.0.into(), Style::new().fg(n.1).bold()));
-            return vec![Row { at: a, pieces: front, pic: None }];
+            return vec![Row { at: a, pieces: front, pic: None, slides: None }];
         }
     }
     if front.is_empty() {
@@ -936,6 +989,12 @@ fn inline(text: &str, a: usize, b: usize, st: Style, open: bool, depth: usize, o
                     None => i = next,
                 }
             }
+            '<' if crate::template::barred_len(r).is_some() => {
+                // a mark of a chat template that is part of the text
+                let (start, e) = (i, i + crate::template::barred_len(r).unwrap());
+                put!(i, e);
+                out.push(Piece::src(start, e, DIM));
+            }
             '<' => {
                 let tag = r.find('>').filter(|&e| e < 300).map(|e| &r[..e + 1]);
                 match tag {
@@ -999,8 +1058,13 @@ fn table_starts(text: &str, a: usize, b: usize, next: usize) -> Option<bool> {
 fn cells(text: &str, a: usize, b: usize) -> Vec<(usize, usize)> {
     let mut out = vec![];
     let (mut from, mut tick, mut skip) = (a, false, false);
+    let mut mark = 0;
     for (i, c) in text[a..b].char_indices() {
+        if c == '<' && !tick {
+            mark = i + crate::template::barred_len(&text[a + i..b]).unwrap_or(0);
+        }
         match c {
+            _ if i < mark => {}
             _ if skip => skip = false,
             '\\' => skip = true,
             '`' => tick = !tick,
@@ -1091,11 +1155,11 @@ fn table(text: &str, a: usize, w: usize) -> (Vec<Row>, usize) {
                 p.extend(c.iter().cloned());
                 p.push(own(" ".repeat(free - left), Style::new()));
             }
-            out.push(Row { at: *line, pieces: p, pic: None });
+            out.push(Row { at: *line, pieces: p, pic: None, slides: None });
         }
         if n == 0 {
             let s: Vec<String> = wide.iter().map(|&w| "─".repeat(w)).collect();
-            out.push(Row { at: *line, pieces: vec![Piece::own(*line, *line, s.join("─┼─"), DIM)], pic: None });
+            out.push(Row { at: *line, pieces: vec![Piece::own(*line, *line, s.join("─┼─"), DIM)], pic: None, slides: None });
         }
     }
     (out, at)
@@ -1105,7 +1169,8 @@ fn table(text: &str, a: usize, w: usize) -> (Vec<Row>, usize) {
 
 /// "name {json}" as name and fields, one below the other. Strings are shown as the text they
 /// stand for, and as code if a path or the name of the field says so. The JSON may still be open.
-fn call(text: &str, w: usize) -> Vec<Row> {
+fn call(text: &str, room: Room) -> Vec<Row> {
+    let w = room.w.max(1);
     let mut out = vec![];
     let mut at = 0;
     while at < text.len() {
@@ -1115,7 +1180,7 @@ fn call(text: &str, w: usize) -> Vec<Row> {
         let name = Piece::src(at, name_end, Style::new().fg(Color::Yellow).bold());
         out.extend(flow(text, vec![name], &[], &[], w, true, at));
         at = match open {
-            Some(o) => json(text, o, w, &mut out),
+            Some(o) => json(text, o, room, &mut out),
             None => line,
         };
         // the line break between two calls
@@ -1131,7 +1196,8 @@ fn call(text: &str, w: usize) -> Vec<Row> {
 }
 
 /// Returns the place behind the value.
-fn json(text: &str, from: usize, w: usize, out: &mut Vec<Row>) -> usize {
+fn json(text: &str, from: usize, room: Room, out: &mut Vec<Row>) -> usize {
+    let w = room.w.max(1);
     let t = text.as_bytes();
     // for each open bracket: is it an object
     let mut open: Vec<bool> = vec![];
@@ -1245,8 +1311,10 @@ fn json(text: &str, from: usize, w: usize, out: &mut Vec<Row>) -> usize {
                         None => vec![Piece::own(l.place(0), l.place(l.text.len()), l.text.as_str(), green)],
                     };
                     tabs(text, &mut p);
-                    if many {
-                        out.extend(flow(text, p, &bar, &bar, w, lang.is_none(), l.place(0)));
+                    if many && lang.is_some() {
+                        out.extend(code_rows(text, p, &bar, room, l.place(0)));
+                    } else if many {
+                        out.extend(flow(text, p, &bar, &bar, w, true, l.place(0)));
                     } else {
                         cur.extend(p);
                     }
@@ -1343,7 +1411,7 @@ mod tests {
     fn rows(mode: Mode, s: &str, w: usize) -> Vec<String> {
         let mut f = Formatter::new(mode, Room { w, ..Room::default() });
         f.update(s, false);
-        f.rows.iter().map(|r| r.line(s, usize::MAX, Style::new()).to_string().trim_end().to_string()).collect()
+        f.rows.iter().map(|r| r.line(s, usize::MAX, Style::new(), 0).to_string().trim_end().to_string()).collect()
     }
 
     fn md(s: &str) -> Vec<String> {
@@ -1353,7 +1421,7 @@ mod tests {
     fn style(s: &str, part: &str) -> Style {
         let mut f = Formatter::new(Mode::Markdown, Room::default());
         f.update(s, true);
-        let l: Vec<Line> = f.rows.iter().map(|r| r.line(s, usize::MAX, Style::new())).collect();
+        let l: Vec<Line> = f.rows.iter().map(|r| r.line(s, usize::MAX, Style::new(), 0)).collect();
         l.iter().flat_map(|l| &l.spans).find(|x| x.content.contains(part)).unwrap_or_else(|| panic!("{part} in {l:?}")).style
     }
 
@@ -1364,7 +1432,7 @@ mod tests {
             ["Title".to_string(), "text bold and it a*b*".into(), "".into(), "• one".into(), "  ☑ two".into(), "3. three".into(), "▌ q".into(), "─".repeat(40)]
         );
         assert_eq!(md("- a list item that is too long for the narrow row"), ["• a list item that is too long for the", "  narrow row"]);
-        assert_eq!(md("```rust\nlet a = \"# no\";\n\n```\nafter"), ["┌─ rust", "│ let a = \"# no\";", "│", "└─", "after"]);
+        assert_eq!(md("```rust\nlet a = \"# no\";\n\n```\nafter"), ["┌─ rust", "│ let a = \"# no\";", "│", "└─ 2 lines", "after"]);
         assert_eq!(md("so $x^2$ costs $5 and $6\n$$\n\\frac{1}{2}\n$$\n\\[ a \\le b \\]"), ["so x² costs $5 and $6", "    1/2", "    a ≤ b"]);
         assert_eq!(md("a_b_c 2*3*4 \\*no\\* [t](http://u) &lt;"), ["a_b_c 234 *no* t (http://u) <"]);
         assert_eq!(md("\\(a \\to b\\) x"), ["a → b x"]);
@@ -1379,6 +1447,7 @@ mod tests {
         assert!(style("a **bold st*", "bold st").add_modifier.contains(Modifier::BOLD));
         assert_eq!(style("use `x y", "x y"), CODE);
         assert_eq!(style("see https://a.b/c.", "https://a.b/c"), LINK);
+        assert_eq!(style("a <|im_pad_x|> b", "<|im_pad_x|>"), DIM);
         assert_eq!(style("```py\ndef f", "def").fg, Some(Color::Magenta));
     }
 
@@ -1390,6 +1459,7 @@ mod tests {
         assert_eq!(r, ["a                │ b", "─────────────────┼──", "some words to    │ x", "wrap here        │"].map(|s| s.to_string()));
         assert_eq!(rows(Mode::Markdown, "|a|b|c|\n|-|-|-|", 8), ["|a|b|c|", "|-|-|-|"]);
         assert_eq!(md("a | b\nno table"), ["a | b", "no table"]);
+        assert_eq!(md("|mark|\n|-|\n|<|eot_id|>|"), ["mark", "──────────", "<|eot_id|>"]);
     }
 
     #[test]
@@ -1422,7 +1492,7 @@ mod tests {
         let line = pics::add(&t::b64(&t::png(160, 80)));
         t::wait(line.trim_start_matches(MARK));
         let get = |mode, s: &str, w| {
-            let mut f = Formatter::new(mode, Room { w, rows: 10, cell: (8, 16) });
+            let mut f = Formatter::new(mode, Room { w, rows: 10, cell: (8, 16), wrap: false });
             f.update(s, false);
             f
         };
@@ -1529,7 +1599,7 @@ mod tests {
                 "┌─ bash (detected)",
                 "│ ne x",
                 "│ cd a/b && ls",
-                "└─",
+                "└─ 2 lines",
                 "Some words go here now.",
                 "",
                 "┌─ rust",
@@ -1544,9 +1614,9 @@ mod tests {
             md("Look at this one:\nint x = f(1);\nreturn x;\n\nThat is all of it."),
             ["Look at this one:", "── cpp (detected)", "int x = f(1);", "return x;", "", "That is all of it."]
         );
-        assert_eq!(md("```\ndef f(x):\n    return x\n```"), ["┌─ python (detected)", "│ def f(x):", "│     return x", "└─"]);
-        assert_eq!(md("```\njust words\n```"), ["┌─", "│ just words", "└─"]);
-        assert_eq!(md("```py\nx = 1\n```sh\nls -l```\nend"), ["┌─ py", "│ x = 1", "┌─ sh", "│ ls -l", "└─", "end"]);
+        assert_eq!(md("```\ndef f(x):\n    return x\n```"), ["┌─ python (detected)", "│ def f(x):", "│     return x", "└─ 2 lines"]);
+        assert_eq!(md("```\njust words\n```"), ["┌─", "│ just words", "└─ 1 line"]);
+        assert_eq!(md("```py\nx = 1\n```sh\nls -l```\nend"), ["┌─ py", "│ x = 1", "┌─ sh", "│ ls -l", "└─ 1 line", "end"]);
         assert_eq!(rows(Mode::Plain, "src/a.rs:7:let x = 1;\nsrc/a.rs:8:x += 2;", 40), ["── rust (detected)", "src/a.rs:7:let x = 1;", "src/a.rs:8:x += 2;"]);
     }
 
@@ -1568,13 +1638,13 @@ mod tests {
                     assert!(f.rows.windows(2).all(|r| r[0].at <= r[1].at), "{mode:?} {w} {i}");
                     for r in &f.rows {
                         for upto in 0..=i {
-                            let l = r.line(&s[..i], upto, Style::new());
+                            let l = r.line(&s[..i], upto, Style::new(), 0);
                             assert!(l.width() <= w.max(2) || w < 7, "{mode:?} {w}: {l}");
                         }
                     }
                 }
                 f.update(s, false);
-                let show = |r: &[Row]| r.iter().map(|r| r.line(s, usize::MAX, Style::new())).collect::<Vec<_>>();
+                let show = |r: &[Row]| r.iter().map(|r| r.line(s, usize::MAX, Style::new(), 0)).collect::<Vec<_>>();
                 assert_eq!(show(&f.rows), show(&whole), "{mode:?} {w}");
             }
         }
@@ -1599,7 +1669,7 @@ mod tests {
                 let half = (0..=s.len() / 2).rev().find(|&i| s.is_char_boundary(i)).unwrap();
                 f.update(&s[..half], true);
                 f.update(&s, true);
-                f.rows.iter().for_each(|r| (0..=s.len()).for_each(|u| drop(r.line(&s, u, Style::new()))));
+                f.rows.iter().for_each(|r| (0..=s.len()).for_each(|u| drop(r.line(&s, u, Style::new(), 0))));
             }
         }
         // long and nasty, but not slow
@@ -1617,5 +1687,23 @@ mod tests {
             }
         }
         assert!(t.elapsed().as_secs_f64() < 10.0, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn code_slides_and_words_do_not() {
+        let text = format!("{}\n```\nlet s = \"日本\"; // {}\nx\n```\n", "word ".repeat(30), "long ".repeat(30));
+        let mut f = Formatter::new(Mode::Markdown, Room { w: 40, wrap: false, ..Default::default() });
+        f.update(&text, false);
+        let at = |x| f.rows.iter().map(|r| r.line(&text, usize::MAX, Style::new(), x).to_string()).collect::<Vec<_>>();
+        let (a, b) = (at(0), at(10));
+        let n = a.iter().position(|l| l.starts_with("│ let")).unwrap();
+        assert!(n >= 4 && a[..n] == b[..n] && f.rows[n].width(&text) > 160, "{a:?}");
+        // the first of the wide characters is cut in half
+        assert!(b[n].starts_with("│  本\"; // long") && b[n + 1] == "│ ", "{b:?}");
+        // far too long to scroll through
+        let text = format!("```json\n{}\n```", "[1],".repeat(300));
+        f = Formatter::new(Mode::Markdown, Room { w: 40, wrap: false, ..Default::default() });
+        f.update(&text, false);
+        assert!(f.rows.len() > 30 && f.rows.iter().all(|r| r.slides.is_none() && r.width(&text) <= 40));
     }
 }

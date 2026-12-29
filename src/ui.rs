@@ -2,12 +2,12 @@
 
 use crate::Shared;
 use crate::gpu::Gpu;
-use crate::live::{Feed, Move};
+use crate::live::{Feed, Move, sign_at};
 use crate::logs::{Line as LogLine, Req, Totals};
 use crate::server::{self, Health, Info, Slot};
 use crate::system::{Proc, Sys};
 use crate::tap::{Note, Talk};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 use serde_json::Value;
@@ -61,6 +61,47 @@ struct View {
     now: f64,
 }
 
+/// A scroll bar as it is on the screen: rows `from..from + vis` of `rows` are shown.
+#[derive(Clone, Copy, Debug)]
+pub struct Bar {
+    pub area: Rect,
+    pub from: usize,
+    pub vis: usize,
+    pub rows: usize,
+}
+
+impl Bar {
+    /// The cells of the bright part.
+    pub fn thumb(&self) -> (usize, usize) {
+        let h = self.area.height as usize;
+        let len = (h * self.vis / self.rows.max(1)).clamp(1, h.max(1));
+        let most = self.rows.saturating_sub(self.vis).max(1);
+        let a = (self.from.min(most) * (h - len.min(h)) + most / 2) / most;
+        (a, a + len.min(h))
+    }
+
+    /// The first row on the screen if the middle of the bright part is put at `y`.
+    fn row(&self, y: u16) -> usize {
+        let h = self.area.height as usize;
+        let (a, b) = self.thumb();
+        let len = b - a;
+        let at = (y.saturating_sub(self.area.y) as usize).saturating_sub(len / 2).min(h - len);
+        let most = self.rows.saturating_sub(self.vis);
+        (at * most + (h - len) / 2) / (h - len).max(1)
+    }
+}
+
+/// What a click does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Click {
+    Tab(usize),
+    Key(KeyCode),
+}
+
+/// rows for one step of the wheel, and columns to the side
+const WHEEL: isize = 3;
+const SIDE: isize = 8;
+
 pub struct App {
     view: View,
     selected: Option<String>,
@@ -70,6 +111,19 @@ pub struct App {
     page: usize,
     /// first key of a pair such as `gg`
     first: Option<char>,
+    /// columns of the log that are scrolled off at the left, and the most that make sense
+    side: usize,
+    side_most: usize,
+    /// the mouse is ours, not the terminal's
+    pub mouse: bool,
+    /// from the last drawing: places to click, and the scroll bar
+    clicks: Vec<(Rect, Click)>,
+    bar: Option<Bar>,
+    /// the sign for the columns
+    sign: Rect,
+    dragging: bool,
+    /// the text itself is being pulled, from here
+    pulled: Option<(u16, u16)>,
     feed: Feed,
     zoom: usize,
     interval: f64,
@@ -102,6 +156,14 @@ impl App {
             scroll: [0; 5],
             page: 15,
             first: None,
+            side: 0,
+            side_most: 0,
+            mouse: true,
+            clicks: vec![],
+            bar: None,
+            sign: Rect::ZERO,
+            dragging: false,
+            pulled: None,
             feed: Feed::default(),
             zoom: 0,
             interval,
@@ -223,6 +285,10 @@ impl App {
         if first.is_some() && k.code == KeyCode::Esc {
             return false;
         }
+        if k.modifiers.contains(KeyModifiers::SHIFT) && matches!(k.code, KeyCode::Left | KeyCode::Right) {
+            self.go(Move::Side(if k.code == KeyCode::Left { -SIDE } else { SIDE }));
+            return false;
+        }
         if let Some(m) = motion(first, k.code, ctrl) {
             self.go(m);
             return false;
@@ -240,11 +306,84 @@ impl App {
         false
     }
 
+    /// Returns true to quit.
+    pub fn mouse(&mut self, m: MouseEvent, shared: &Mutex<Shared>) -> bool {
+        // some terminals keep the wheel with Shift or Ctrl for themselves, so the lower border does it too
+        let sideways = !m.modifiers.is_empty() || !self.sign.is_empty() && m.row == self.sign.y;
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => return self.click(m.column, m.row, shared),
+            MouseEventKind::Drag(MouseButton::Left) if self.dragging => self.drag(m.row),
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some((x, y)) = self.pulled.replace((m.column, m.row)) {
+                    let by = |from: u16, to: u16| from as isize - to as isize;
+                    if x != m.column {
+                        self.go(Move::Side(by(x, m.column)));
+                    }
+                    if y != m.row {
+                        self.go(Move::Line(by(y, m.row)));
+                    }
+                }
+            }
+            MouseEventKind::Up(_) => (self.dragging, self.pulled) = (false, None),
+            // the help lies on top of what would move
+            _ if self.help => {}
+            MouseEventKind::ScrollUp => self.go(if sideways { Move::Side(-SIDE) } else { Move::Line(-WHEEL) }),
+            MouseEventKind::ScrollDown => self.go(if sideways { Move::Side(SIDE) } else { Move::Line(WHEEL) }),
+            MouseEventKind::ScrollLeft => self.go(Move::Side(-SIDE)),
+            MouseEventKind::ScrollRight => self.go(Move::Side(SIDE)),
+            _ => {}
+        }
+        false
+    }
+
+    fn click(&mut self, x: u16, y: u16, shared: &Mutex<Shared>) -> bool {
+        (self.dragging, self.pulled) = (false, None);
+        if self.help {
+            self.help = false;
+            return false;
+        }
+        // it goes on with what was typed
+        self.typing = false;
+        let at = (x, y).into();
+        if self.bar.is_some_and(|b| b.area.contains(at)) {
+            self.dragging = true;
+            self.drag(y);
+        } else if self.sign.contains(at) {
+            self.go(Move::Side(if x < self.sign.x + self.sign.width / 2 { -SIDE } else { SIDE }));
+        } else if let Some(row) = self.feed.link(x, y).filter(|_| self.tab == LIVE) {
+            self.feed.show_row(row);
+        } else if let Some(c) = self.clicks.iter().find(|c| c.0.contains(at)).map(|c| c.1) {
+            match c {
+                Click::Tab(t) => self.tab = t,
+                Click::Key(k) => return self.key(k.into(), shared),
+            }
+        } else {
+            self.pulled = Some((x, y));
+        }
+        false
+    }
+
+    fn drag(&mut self, y: u16) {
+        let Some(b) = self.bar else { return };
+        let row = b.row(y);
+        // the end of the text is followed again
+        let end = row + b.vis >= b.rows;
+        match self.tab {
+            LIVE if end => self.go(Move::Bottom),
+            LIVE => self.feed.show_row(row),
+            t => self.scroll[t] = row,
+        }
+    }
+
     fn go(&mut self, m: Move) {
         if self.tab == LIVE {
             if let Some(i) = self.index() {
                 self.feed.go(m, &self.view.servers[i].talks);
             }
+            return;
+        }
+        if let Move::Side(n) = m {
+            self.side = self.side.min(self.side_most).saturating_add_signed(n).min(self.side_most);
             return;
         }
         let page = self.page as isize;
@@ -255,7 +394,7 @@ impl App {
             Move::Page(n) => s.saturating_add_signed(n * (page - 2).max(1)),
             Move::Top => 0,
             Move::Bottom => usize::MAX / 2,
-            Move::Part(_) | Move::Request(_) | Move::Match(_) => return,
+            Move::Part(_) | Move::Request(_) | Move::Match(_) | Move::Side(_) => return,
         };
     }
 
@@ -272,6 +411,7 @@ impl App {
             KeyCode::Tab => self.tab = (self.tab + 1) % TABS.len(),
             KeyCode::BackTab => self.tab = (self.tab + TABS.len() - 1) % TABS.len(),
             KeyCode::Char(' ' | 'p') => self.paused = !self.paused,
+            KeyCode::Char('m') => self.mouse = !self.mouse,
             KeyCode::Char('z') => self.zoom = (self.zoom + 1) % ZOOM.len(),
             KeyCode::Char('e') => {
                 self.problems_only = !self.problems_only;
@@ -329,6 +469,10 @@ fn motion(first: Option<char>, code: KeyCode, ctrl: bool) -> Option<Move> {
         (Some('g'), _, 'g') => Move::Top,
         (Some('['), _, '[') => Move::Request(-1),
         (Some(']'), _, ']') => Move::Request(1),
+        (_, _, 'H') => Move::Side(-SIDE),
+        (_, _, 'L') => Move::Side(SIDE),
+        (_, _, '0') => Move::Side(isize::MIN),
+        (_, _, '$') => Move::Side(isize::MAX),
         (_, _, 'j') => Move::Line(1),
         (_, _, 'k') => Move::Line(-1),
         (_, _, 'G') => Move::Bottom,
@@ -338,6 +482,20 @@ fn motion(first: Option<char>, code: KeyCode, ctrl: bool) -> Option<Move> {
         (_, _, 'N') => Move::Match(-1),
         _ => return None,
     })
+}
+
+/// A scroll bar on the right border of a panel.
+fn draw_bar(f: &mut Frame, panel: Rect, skip: u16, from: usize, vis: usize, rows: usize) -> Option<Bar> {
+    let area = Rect::new(panel.right().saturating_sub(1), panel.y + 1 + skip, 1, panel.height.saturating_sub(2 + skip)).intersection(f.area());
+    if rows <= vis || area.is_empty() {
+        return None;
+    }
+    let bar = Bar { area, from, vis, rows };
+    let (a, b) = bar.thumb();
+    for y in a..b {
+        f.buffer_mut()[(area.x, area.y + y as u16)].set_symbol("█").set_fg(Color::Gray);
+    }
+    Some(bar)
 }
 
 /// The screen as plain text, for --snapshot and the tests.
@@ -357,6 +515,9 @@ pub fn to_text(app: &mut App, w: u16, h: u16) -> String {
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     app.feed.spots.clear();
+    app.clicks.clear();
+    app.bar = None;
+    app.sign = Rect::ZERO;
     let idx = app.index();
     let alerts = idx.map_or(vec![], |i| alerts(&app.view, &app.view.servers[i]));
     let n_alerts = (alerts.len() as u16).min(3);
@@ -379,6 +540,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 let s = &app.view.servers[i];
                 (app.feed.sharp, app.feed.cell) = (app.sharp, app.cell);
                 app.feed.draw(f, body, &s.note, &s.talks, app.view.now);
+                app.bar = app.feed.bar;
+                app.sign = app.feed.sign;
             }
         },
     }
@@ -421,10 +584,13 @@ fn short_model(n: &str) -> String {
     }
 }
 
-fn draw_head(f: &mut Frame, a: Rect, app: &App, idx: Option<usize>) {
+fn draw_head(f: &mut Frame, a: Rect, app: &mut App, idx: Option<usize>) {
     let mut l1 = vec![" llamatop ".bold().fg(Color::Black).bg(GEN), " ".into()];
+    let mut x = a.x + 11;
     for (i, t) in TABS.iter().enumerate() {
         let t = format!(" {} {t} ", i + 1);
+        app.clicks.push((Rect::new(x, a.y, t.len() as u16, 1), Click::Tab(i)));
+        x += t.len() as u16;
         l1.push(if i == app.tab { t.bold().reversed() } else { t.fg(DIM) });
     }
     if app.paused {
@@ -441,7 +607,13 @@ fn draw_head(f: &mut Frame, a: Rect, app: &App, idx: Option<usize>) {
         l.push("  ".into());
         l.push(model_name(s).bold());
         if app.view.servers.len() > 1 {
-            l.push(format!("   ◀ server {} of {} ▶", i + 1, app.view.servers.len()).fg(WARN));
+            let t = format!("◀ server {} of {} ▶", i + 1, app.view.servers.len());
+            let (x, w) = (a.x + l.iter().map(Span::width).sum::<usize>() as u16 + 3, Span::raw(&t).width() as u16);
+            // the left half goes back, the right half on
+            app.clicks.push((Rect::new(x, a.y + 1, w / 2, 1), Click::Key(KeyCode::Left)));
+            app.clicks.push((Rect::new(x + w / 2, a.y + 1, w - w / 2, 1), Click::Key(KeyCode::Right)));
+            l.push("   ".into());
+            l.push(t.fg(WARN));
         }
         lines.push(Line::from(l));
         let mut p = vec![];
@@ -468,7 +640,7 @@ fn read_part(s: &ServerView) -> Option<f64> {
     }
 }
 
-fn draw_foot(f: &mut Frame, a: Rect, app: &App) {
+fn draw_foot(f: &mut Frame, a: Rect, app: &mut App) {
     let l = if app.typing {
         Line::from(vec![
             " search: ".fg(WARN),
@@ -478,8 +650,10 @@ fn draw_foot(f: &mut Frame, a: Rect, app: &App) {
         ])
     } else {
         let mut v = vec![];
+        let mut x = a.x;
         for (k, t) in [
             ("q", "quit"),
+            ("?", "help"),
             ("1-5", "tab"),
             ("hl", "server"),
             ("jk", "scroll"),
@@ -488,14 +662,27 @@ fn draw_foot(f: &mut Frame, a: Rect, app: &App) {
             ("/", if app.tab == LIVE { "search" } else { "search log" }),
             ("e", "problems"),
             ("f", "raw text"),
-            ("i", "web pictures"),
-            ("?", "help"),
+            ("i", "pictures"),
+            ("o", "outline"),
+            ("w", if app.feed.wrap { "unwrap" } else { "wrap" }),
+            ("m", if app.mouse { "select text" } else { "use mouse" }),
         ] {
             // only where it does something
             let live = app.tab == LIVE;
-            if ["f", "i"].contains(&k) && !live || ["z", "e"].contains(&k) && live {
+            if ["f", "i", "o", "w"].contains(&k) && !live || ["z", "e"].contains(&k) && live {
                 continue;
             }
+            let key = match k {
+                "space" => Some(KeyCode::Char(' ')),
+                "jk" | "1-5" => None,
+                "hl" => Some(KeyCode::Right),
+                k => k.chars().next().map(KeyCode::Char),
+            };
+            let w = Span::raw(format!(" {k} {t} ")).width() as u16;
+            if let Some(key) = key {
+                app.clicks.push((Rect::new(x, a.y, w, 1), Click::Key(key)));
+            }
+            x += w;
             v.push(format!(" {k}").bold());
             v.push(format!(" {t} ").fg(DIM));
         }
@@ -514,21 +701,27 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("gg G, Home End", "first, last (live: G follows again)"),
         ("{ }", "live: message, thinking, answer before, after"),
         ("[[ ]]", "live: request before, after"),
+        ("H L, 0 $", "live, log: sideways, to the start, to the end"),
         ("/ n N", "live: search, next and previous match"),
         ("z", "seconds per column in the charts"),
         ("space", "hold the screen still"),
         ("f", "live: formatted or raw text"),
         ("i", "live: load pictures from the web"),
+        ("o", "live: show or hide the outline"),
+        ("w", "live: wrap long lines of code"),
         ("e", "log: warnings and errors only"),
         ("/", "log: search, Esc clears"),
         ("r", "read the slots now"),
+        ("m", "give the mouse to the terminal, to select text"),
         ("q", "quit"),
     ];
     let mut t: Vec<Line> = rows.iter().map(|(k, d)| Line::from(vec![format!(" {k:<18}").bold(), (*d).into()])).collect();
     t.push("".into());
+    t.push(" Mouse: wheel, tabs, servers, scroll bars, outline, footer.".fg(DIM).into());
+    t.push(" Sideways: pull at the text, or use the wheel on the lower border.".fg(DIM).into());
     t.push(" It only watches. Slots are read while the server".fg(DIM).into());
     t.push(" works: on an idle one that would hold off sleep.".fg(DIM).into());
-    let (w, h) = (68.min(area.width), (t.len() as u16 + 2).min(area.height));
+    let (w, h) = (70.min(area.width), (t.len() as u16 + 2).min(area.height));
     let r = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
     f.render_widget(Clear, r);
     f.render_widget(Paragraph::new(t).block(panel("Keys")), r);
@@ -543,7 +736,7 @@ pub fn panel<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
 
 // ---------------------------------------------------------------- overview
 
-fn draw_overview(f: &mut Frame, a: Rect, app: &App, i: usize) {
+fn draw_overview(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
     let s = &app.view.servers[i];
     let slot_h = (s.slots.len().max(1) as u16 + 3).min((a.height / 3).max(4));
     let wide = a.width >= 100;
@@ -556,6 +749,8 @@ fn draw_overview(f: &mut Frame, a: Rect, app: &App, i: usize) {
         draw_speed(f, p, app, "Prompt", &s.prompt_hist, PROMPT);
         draw_hardware(f, r, &app.view, Some(s));
         draw_slots(f, slots, s, app.view.now);
+        app.clicks.push((reqs, Click::Tab(1)));
+        app.clicks.push((l, Click::Key(KeyCode::Char('z'))));
         draw_recent(f, reqs, s);
     } else {
         let [g, hw, slots, reqs] = Layout::vertical([Constraint::Length(5), Constraint::Length(11), Constraint::Length(slot_h), Constraint::Min(0)]).areas(a);
@@ -936,6 +1131,7 @@ fn draw_requests(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
     }
     let it = s.active.iter().chain(s.done.iter().rev()).skip(from).take(vis);
     f.render_widget(request_table(it, body.width).block(b), body);
+    app.bar = draw_bar(f, body, 1, from, vis, n);
 }
 
 fn position(from: usize, vis: usize, n: usize) -> Span<'static> {
@@ -970,6 +1166,11 @@ fn draw_log(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
     if !app.search.is_empty() {
         t.push(format!("  \"{}\"", app.search).fg(WARN));
     }
+    // the text is behind the time of day
+    let room = a.width.saturating_sub(12) as usize;
+    let most = lines.iter().skip(from).take(vis).map(|l| Span::raw(l.text.as_str()).width()).max().unwrap_or(0).saturating_sub(room);
+    let x = app.side.min(most);
+    app.side_most = most;
     let out: Vec<Line> = lines
         .iter()
         .skip(from)
@@ -981,11 +1182,18 @@ fn draw_log(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
                 'D' => DIM,
                 _ => Color::Reset,
             };
-            Line::from(vec![format!(" {:<8} ", l.at.map_or(String::new(), clock)).fg(DIM), Span::raw(l.text.as_str()).fg(c)])
+            Line::from(vec![format!(" {:<8} ", l.at.map_or(String::new(), clock)).fg(DIM), Span::raw(l.text.chars().skip(x).collect::<String>()).fg(c)])
         })
         .collect();
-    let b = panel(t).title_bottom(Line::from(format!(" {} ", s.log_source)).fg(DIM));
+    let mut b = panel(t).title_bottom(Line::from(format!(" {} ", s.log_source)).fg(DIM));
+    if most > 0 {
+        let l = Line::from(format!(" ◀ column {} ▶ ", x + 1)).fg(DIM);
+        app.sign = sign_at(a, &l);
+        b = b.title_bottom(l.right_aligned());
+    }
+    let n = lines.len();
     f.render_widget(Paragraph::new(out).block(b), a);
+    app.bar = draw_bar(f, a, 0, from, vis, n);
 }
 
 // ---------------------------------------------------------------- config
@@ -1048,6 +1256,7 @@ fn draw_config(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
         let title = vec![t.to_string().bold(), position(from, vis, l.len())];
         f.render_widget(Paragraph::new(l.into_iter().skip(from).take(vis).collect::<Vec<_>>()).block(panel(title)), r);
     };
+    let rows = if two { left.len().max(right.len()) } else { left.len() + 1 + right.len() };
     if two {
         app.scroll[3] = app.scroll[3].min(left.len().max(right.len()).saturating_sub(vis));
         let [l, r] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(a);
@@ -1059,6 +1268,7 @@ fn draw_config(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
         app.scroll[3] = app.scroll[3].min(left.len().saturating_sub(vis));
         draw(f, a, "Config", left, app.scroll[3]);
     }
+    app.bar = draw_bar(f, a, 0, app.scroll[3], vis, rows);
 }
 
 fn secret_flag(k: &str) -> bool {
@@ -1389,5 +1599,92 @@ mod tests {
         assert_eq!((a.tab, a.feed.search.as_str(), a.search.as_str()), (4, "bad", ""));
         press(&mut a, "\x1b");
         assert_eq!(a.feed.search, "");
+    }
+
+    fn mouse(a: &mut App, kind: MouseEventKind, x: u16, y: u16) {
+        a.mouse(MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE }, &Mutex::new(Shared::default()));
+    }
+
+    #[test]
+    fn the_mouse_reaches_everything() {
+        const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+        const DRAG: MouseEventKind = MouseEventKind::Drag(MouseButton::Left);
+        let mut a = app();
+        let mut other = app().view.servers.remove(0);
+        other.info.key = "k2".into();
+        a.view.servers.push(other);
+        let find = |a: &mut App, s: &str| {
+            let t = to_text(a, 140, 20);
+            let (y, l) = t.lines().enumerate().find(|l| l.1.contains(s)).unwrap_or_else(|| panic!("{s} in\n{t}"));
+            (l[..l.find(s).unwrap()].chars().count() as u16, y as u16)
+        };
+        for (i, t) in TABS.iter().enumerate().rev() {
+            let (x, y) = find(&mut a, &format!("{} {t}", i + 1));
+            mouse(&mut a, DOWN, x, y);
+            assert_eq!(a.tab, i);
+        }
+        let (x, y) = find(&mut a, "▶");
+        mouse(&mut a, DOWN, x, y);
+        assert_eq!(a.selected.as_deref(), Some("k2"));
+        let (x, y) = find(&mut a, "◀");
+        mouse(&mut a, DOWN, x, y);
+        assert_eq!(a.selected.as_deref(), Some("k"));
+        let (x, y) = find(&mut a, "help");
+        mouse(&mut a, DOWN, x, y);
+        assert!(a.help);
+        mouse(&mut a, DOWN, 0, 0);
+        assert!(!a.help);
+        // the log: wheel, scroll bar, sideways
+        a.tab = 2;
+        for i in 0..200 {
+            a.view.servers[0].log_lines.push_back(LogLine { at: None, level: 'I', text: format!("n{i} {}", "x".repeat(200)) });
+        }
+        to_text(&mut a, 100, 20);
+        mouse(&mut a, MouseEventKind::ScrollDown, 5, 5);
+        assert_eq!(a.scroll[2], 3);
+        mouse(&mut a, MouseEventKind::ScrollUp, 5, 5);
+        assert_eq!(a.scroll[2], 0);
+        let b = a.bar.unwrap();
+        mouse(&mut a, DOWN, b.area.x, b.area.bottom() - 1);
+        assert_eq!(a.scroll[2], b.rows - b.vis);
+        mouse(&mut a, DRAG, 3, b.area.y);
+        assert_eq!(a.scroll[2], 0);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 3, b.area.y);
+        mouse(&mut a, DRAG, 3, b.area.bottom());
+        assert_eq!(a.scroll[2], 0);
+        assert!(to_text(&mut a, 100, 20).contains("n199"));
+        mouse(&mut a, MouseEventKind::ScrollRight, 5, 5);
+        let t = to_text(&mut a, 100, 20);
+        assert!(!t.contains("n199") && t.contains("column 9"), "{t}");
+        // the wheel on the lower border, and its two arrows
+        let s = a.sign;
+        mouse(&mut a, MouseEventKind::ScrollDown, 5, s.y);
+        assert_eq!((a.side, a.scroll[2]), (16, 0));
+        mouse(&mut a, DOWN, s.x + 1, s.y);
+        assert_eq!(a.side, 8);
+        mouse(&mut a, DOWN, s.right() - 2, s.y);
+        assert_eq!(a.side, 16);
+        // pulling at the text moves it both ways
+        mouse(&mut a, DOWN, 50, 12);
+        mouse(&mut a, DRAG, 46, 7);
+        assert_eq!((a.side, a.scroll[2]), (20, 5));
+        mouse(&mut a, DRAG, 50, 12);
+        assert_eq!((a.side, a.scroll[2]), (16, 0));
+        press(&mut a, "$");
+        assert_eq!(a.side, a.side_most);
+        press(&mut a, "0");
+        assert_eq!(a.side, 0);
+    }
+
+    #[test]
+    fn a_bar_shows_and_finds_every_place() {
+        for (h, vis, rows) in [(1, 1, 5), (3, 10, 11), (20, 20, 21), (20, 20, 100_000), (50, 7, 60)] {
+            let b = |from| Bar { area: Rect::new(0, 4, 1, h), from, vis, rows };
+            assert_eq!(b(0).thumb().0, 0);
+            assert_eq!(b(rows - vis).thumb().1, h as usize);
+            if h > 1 && b(0).thumb().1 < h as usize {
+                assert_eq!((b(0).row(4), b(0).row(4 + h)), (0, rows - vis));
+            }
+        }
     }
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 - 2026-12-29
+
+- Live tab: an outline of all requests and their parts, a scroll bar that shows them, and words, lines and time for each part.
+- Long lines of code are no longer wrapped, but scroll sideways (`H` `L` `0` `$`). `w` wraps them. The Log tab scrolls sideways too.
+- Live tab: the marks of chat templates (`<|im_start|>`, `<|channel|>`, `[INST]`, …) become headings, for the templates of all common models.
+- Mouse: wheel, scroll bars, tabs, servers, outline and the keys in the last line. `m` or `--no-mouse` leaves it to the terminal.
+
 ## 0.2.0 - 2026-12-29
 
 - New Live tab: the prompt, the thinking and the answer as text, while they go through the server.

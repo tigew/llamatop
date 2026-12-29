@@ -4,6 +4,7 @@
 //! Everything here is untrusted and may start in the middle or have holes.
 
 use crate::packet::{self, Segment};
+use crate::template::{Cutter, Named};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -27,6 +28,19 @@ pub enum Kind {
     Thinking,
     Answer,
     Tool,
+    /// the model went on with the turn of somebody else
+    Turn(&'static str),
+}
+
+impl Named for Kind {
+    fn named(role: &str) -> Kind {
+        match role {
+            "assistant" => Kind::Answer,
+            "thinking" => Kind::Thinking,
+            "tool call" => Kind::Tool,
+            r => Kind::Turn(["user", "system", "developer", "tool", "tools"].into_iter().find(|x| *x == r).unwrap_or("other")),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,8 +71,10 @@ pub struct Talk {
     keys: Arc<Vec<u64>>,
     pub streams: bool,
     pub out: Vec<(Kind, String)>,
-    /// the answer writes its thinking between <think> tags, and that part is open
-    in_think: bool,
+    /// first and last moment of each part of `out`
+    pub when: Vec<(f64, f64)>,
+    /// finds the marks of a chat template in the text of this kind
+    cutter: Option<(Kind, Cutter)>,
 }
 
 /// Whether the traffic can be read.
@@ -165,6 +181,7 @@ impl Tap {
     fn end(&mut self, id: u64, state: End, now: f64) {
         if let Some(t) = self.talks.iter_mut().find(|t| t.id == id && t.state == End::Running) {
             let t = Arc::make_mut(t);
+            t.flush();
             t.state = state;
             t.end = Some(now);
         }
@@ -204,7 +221,8 @@ impl Tap {
             prompt: prompt.map(Arc::new),
             streams,
             out: vec![],
-            in_think: false,
+            when: vec![],
+            cutter: None,
             known,
             keys: Arc::new(keys),
         }));
@@ -266,10 +284,13 @@ impl Tap {
                 }
             }
             (false, Event::Hole) => {
-                if let Some(t) = c.talk.and_then(|id| self.talks.iter_mut().find(|t| t.id == id))
-                    && let Some(o) = Arc::make_mut(t).out.last_mut()
-                {
-                    o.1.push_str(" […] ");
+                if let Some(t) = c.talk.and_then(|id| self.talks.iter_mut().find(|t| t.id == id)) {
+                    let t = Arc::make_mut(t);
+                    match (&mut t.cutter, t.out.last_mut()) {
+                        (Some(c), Some(_)) => c.1.push(" […] ", &mut t.out),
+                        (None, Some(o)) => o.1.push_str(" […] "),
+                        _ => {}
+                    }
                 }
             }
             (false, Event::End(body)) => {
@@ -300,6 +321,10 @@ impl Tap {
         for (k, s) in parts.into_iter().filter(|p| !p.1.is_empty()) {
             t.first.get_or_insert(now);
             t.write(k, &clean(&s));
+            t.when.resize(t.out.len(), (now, now));
+            if let Some(w) = t.when.last_mut() {
+                w.1 = now;
+            }
         }
     }
 }
@@ -316,56 +341,32 @@ impl Talk {
         p + self.out.iter().map(|o| o.1.len()).sum::<usize>()
     }
 
-    /// Appends to the last part if it is of the same kind. Thinking that arrives as <think> tags
-    /// inside the answer (servers with `--reasoning-format none`) is told apart here.
+    /// Appends to the last part if it is of the same kind. Marks of a template inside the text, such
+    /// as <think> with `--reasoning-format none`, begin parts of their own.
     fn write(&mut self, kind: Kind, s: &str) {
-        let k = if kind == Kind::Answer && self.in_think { Kind::Thinking } else { kind };
-        let fresh = match self.out.last_mut() {
-            Some(l) if l.0 == k => {
-                // no empty lines at the start of a part
-                l.1.push_str(if l.1.is_empty() { s.trim_start_matches('\n') } else { s });
-                false
+        if kind == Kind::Tool {
+            self.flush();
+            match self.out.last_mut() {
+                Some(l) if l.0 == kind => l.1.push_str(s),
+                _ => self.out.push((kind, s.trim_start_matches('\n').to_string())),
             }
-            _ => {
-                self.out.push((k, s.trim_start_matches('\n').to_string()));
-                true
-            }
-        };
-        if kind != Kind::Answer {
             return;
         }
-        let first = self.out.len() == 1;
-        let l = self.out.last_mut().unwrap();
-        if !self.in_think && first && l.1.trim_start().starts_with("<think>") {
-            l.0 = Kind::Thinking;
-            l.1 = l.1.trim_start()["<think>".len()..].trim_start_matches('\n').to_string();
-            self.in_think = true;
+        if self.cutter.as_ref().is_none_or(|c| c.0 != kind) {
+            self.flush();
+            let role = if kind == Kind::Thinking { "thinking" } else { "assistant" };
+            self.cutter = Some((kind, Cutter::answer(role, !self.out.is_empty())));
         }
-        // some templates put the opening tag into the prompt, so only the closing one is seen
-        if (self.in_think || first)
-            && let Some(at) = l.1.rfind_tag(s.len(), fresh)
-        {
-            let rest = l.1[at + "</think>".len()..].trim_start().to_string();
-            l.0 = Kind::Thinking;
-            l.1.truncate(at);
-            self.in_think = false;
-            self.out.push((Kind::Answer, rest));
-        }
+        self.cutter.as_mut().unwrap().1.push(s, &mut self.out);
     }
-}
 
-trait FindTag {
-    fn rfind_tag(&self, new: usize, fresh: bool) -> Option<usize>;
-}
-
-impl FindTag for String {
-    /// Looks for "</think>" where it can be new: in the last `new` bytes and a tag's length before.
-    fn rfind_tag(&self, new: usize, fresh: bool) -> Option<usize> {
-        let mut from = if fresh { 0 } else { self.len().saturating_sub(new + "</think>".len()) };
-        while !self.is_char_boundary(from) {
-            from -= 1;
+    /// Writes what was held back because it could be the start of a mark.
+    fn flush(&mut self) {
+        if let Some((_, mut c)) = self.cutter.take() {
+            c.finish(&mut self.out);
+            let now = self.when.last().map_or(self.start, |w| w.1);
+            self.when.resize(self.out.len(), (now, now));
         }
-        self[from..].find("</think>").map(|i| from + i)
     }
 }
 
@@ -731,7 +732,16 @@ fn prompt_of(v: &Value) -> Vec<(String, String)> {
         });
         add("thinking", text_of(&m["reasoning_content"]));
         let t = if m["content"].is_null() && m["role"].is_null() { text_of(m) } else { text_of(&m["content"]) };
-        add(role, t);
+        if role == "assistant" {
+            // some programs send the marks back
+            let mut parts: Vec<(String, String)> = vec![];
+            let mut c = Cutter::answer("assistant", false);
+            c.push(&t, &mut parts);
+            c.finish(&mut parts);
+            parts.into_iter().for_each(|p| add(&p.0, p.1));
+        } else {
+            add(role, t);
+        }
         for c in m["tool_calls"].as_array().into_iter().flatten() {
             add("tool call", text_of(&c["function"]));
         }
@@ -741,7 +751,11 @@ fn prompt_of(v: &Value) -> Vec<(String, String)> {
     }
     add("before", text_of(&v["input_prefix"]));
     add("after", text_of(&v["input_suffix"]));
-    add("prompt", text_of(&v["prompt"]));
+    let t = text_of(&v["prompt"]);
+    match crate::template::split(&t) {
+        Some(parts) => parts.into_iter().for_each(|p| add(&p.0, p.1)),
+        None => add("prompt", t),
+    }
     out
 }
 
@@ -865,8 +879,9 @@ pub mod tests {
             state,
             prompt,
             streams: true,
+            when: out.iter().enumerate().map(|(i, _)| (1.5 + i as f64, 2.5 + i as f64)).collect(),
             out,
-            in_think: false,
+            cutter: None,
             known: (0, 0),
             keys: Arc::default(),
         })
@@ -1010,6 +1025,23 @@ pub mod tests {
             }
             assert_eq!(w.out(), [(Kind::Thinking, "let me see"), (Kind::Answer, "It is <think> 4</think>")], "{opening}");
         }
+    }
+
+    #[test]
+    fn marks_of_templates() {
+        let mut w = Wire::new();
+        w.post("/completion", json!({"prompt": "<|im_start|>system\nS<|im_end|>\n<|im_start|>user\nU<|im_end|>\n<|im_start|>assistant\n", "stream": true}));
+        let p: Vec<_> = w.last().prompt.as_ref().unwrap().iter().map(|p| format!("{}:{}", p.0, p.1)).collect();
+        assert_eq!(p, ["system:S", "user:U"]);
+        w.sse_head();
+        for t in ["<|chan", "nel|>analysis<|mess", "age|>hm", "m<|end|><|start|>assistant<|channel|>final", "<|message|>yes", " <"] {
+            w.event(&json!({"content": t, "stop": false}).to_string());
+        }
+        assert_eq!(w.out(), [(Kind::Thinking, "hmm"), (Kind::Answer, "yes ")]);
+        w.event(&json!({"content": "", "stop": true}).to_string());
+        // what looked like the start of a mark is not lost
+        assert_eq!(w.out(), [(Kind::Thinking, "hmm"), (Kind::Answer, "yes <")]);
+        assert_eq!(w.last().when.len(), 2);
     }
 
     #[test]

@@ -7,14 +7,14 @@ use crate::format::{Formatter, Mode, Room};
 use crate::pics;
 use crate::sharp::Spot;
 use crate::tap::{End, Kind, Note, Talk};
-use crate::ui::{BAD, DIM, GEN, OK, PROMPT, WARN, clock, count, dur, panel};
+use crate::ui::{BAD, Bar, DIM, GEN, OK, PROMPT, WARN, clock, count, dur, panel};
 use ratatui::crossterm::event::KeyCode;
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// The cursor covers what is waiting in about this many seconds, and moves at least this many
 /// characters a second.
@@ -60,7 +60,13 @@ pub enum Move {
     Part(isize),
     Request(isize),
     Match(isize),
+    /// columns to the side, for long lines
+    Side(isize),
 }
+
+/// the outline at the side, and the least room for text that it leaves
+const OUTLINE: u16 = 30;
+const TEXT: u16 = 70;
 
 #[derive(Default)]
 pub struct Feed {
@@ -97,6 +103,40 @@ pub struct Feed {
     hit: Option<((u64, usize), usize, usize)>,
     /// the last search found nothing
     missed: bool,
+    /// all matches: (talk, row in it)
+    matches: Vec<(u64, usize)>,
+    /// columns that are scrolled off at the left, and the most that make sense for the lines on the screen
+    side: usize,
+    side_most: usize,
+    /// long lines of code are wrapped, so nothing goes on at the side
+    pub wrap: bool,
+    no_outline: bool,
+    /// the parts on the screen and before, from the last drawing
+    marks: Vec<Mark>,
+    /// from the last drawing, for the mouse
+    pub bar: Option<Bar>,
+    links: Vec<(Rect, usize)>,
+    /// the sign for the columns, on the border at the bottom
+    pub sign: Rect,
+}
+
+/// A place that the outline and the scroll bar show.
+#[derive(Clone, Copy)]
+struct Mark {
+    row: usize,
+    /// number among the talks on the screen
+    talk: usize,
+    /// None: the head of the request
+    part: Option<(bool, Head)>,
+}
+
+/// The heading of a part, among the rows of the prompt or the output.
+#[derive(Clone, Copy)]
+struct Head {
+    row: usize,
+    part: usize,
+    words: usize,
+    lines: usize,
 }
 
 /// The rows of a talk, for the prompt and for the output.
@@ -108,6 +148,42 @@ struct Rows {
     pics: u64,
     parts: [Vec<(Mode, Formatter)>; 2],
     rows: [Vec<Row>; 2],
+    heads: [Vec<Head>; 2],
+}
+
+/// Name and colour of a part.
+fn name(t: &Talk, out: bool, i: usize) -> (&str, Color) {
+    if out {
+        match t.out[i].0 {
+            Kind::Thinking => ("thinking", Color::Blue),
+            Kind::Answer => ("answer", GEN),
+            Kind::Tool => ("tool call", WARN),
+            Kind::Turn(r) => (r, PROMPT),
+        }
+    } else {
+        let role = prompt(t)[i].0.as_str();
+        let c = match role {
+            "system" | "developer" | "tools" => DIM,
+            "tool" | "tool call" => WARN,
+            "assistant" => GEN,
+            _ => PROMPT,
+        };
+        (role, c)
+    }
+}
+
+/// How long the model wrote on this part.
+fn time_of(t: &Talk, out: bool, i: usize) -> Option<f64> {
+    t.when.get(i).filter(|_| out && t.streams).map(|w| w.1 - w.0)
+}
+
+fn state_colour(t: &Talk) -> Color {
+    match t.state {
+        End::Running => GEN,
+        End::Done => OK,
+        End::Cut => WARN,
+        End::Error(_) => BAD,
+    }
 }
 
 fn prompt(t: &Talk) -> &[(String, String)] {
@@ -231,16 +307,47 @@ impl Feed {
             KeyCode::Char('f') => {
                 self.raw = !self.raw;
                 // the rows are others now, so a place among them means nothing
-                (self.held, self.hit) = (None, None);
+                self.forget();
+            }
+            KeyCode::Char('w') => {
+                self.wrap = !self.wrap;
+                self.side = 0;
+                self.forget();
+            }
+            KeyCode::Char('o') => {
+                self.no_outline = !self.no_outline;
+                self.forget();
             }
             _ => return false,
         }
         true
     }
 
+    fn forget(&mut self) {
+        (self.held, self.hit) = (None, None);
+        self.matches.clear();
+    }
+
     pub fn stop_search(&mut self) {
         self.search.clear();
         (self.hit, self.missed) = (None, false);
+        self.matches.clear();
+    }
+
+    /// The row that an entry of the outline leads to.
+    pub fn link(&self, x: u16, y: u16) -> Option<usize> {
+        self.links.iter().find(|l| l.0.contains((x, y).into())).map(|l| l.1)
+    }
+
+    /// Brings a row to the top of the screen.
+    pub fn show_row(&mut self, row: usize) {
+        self.place(row, row < self.top);
+    }
+
+    fn place(&mut self, to: usize, back: bool) {
+        self.held = if back || to < self.follow { self.starts.iter().rev().find(|s| s.1 <= to).map(|s| (s.0, to - s.1)) } else { None };
+        // several keys can come before the next picture
+        self.top = to.min(self.follow);
     }
 
     pub fn go(&mut self, m: Move, talks: &[Arc<Talk>]) {
@@ -265,20 +372,17 @@ impl Feed {
                 Some(row) => (row.saturating_sub(self.size.1 / 3).min(self.follow), true),
                 None => return,
             },
+            Move::Side(n) => {
+                self.side = self.side.min(self.side_most).saturating_add_signed(n).min(self.side_most);
+                return;
+            }
         };
-        self.held = if back || to < self.follow { self.starts.iter().rev().find(|s| s.1 <= to).map(|s| (s.0, to - s.1)) } else { None };
-        // several keys can come before the next picture
-        self.top = to.min(self.follow);
+        self.place(to, back);
     }
 
     /// The rows with a heading of a part.
     fn parts(&self) -> Vec<usize> {
-        let mut v = vec![];
-        for (id, start) in &self.starts {
-            let rows = self.rows.get(id).into_iter().flat_map(|e| e.rows.iter().flatten());
-            v.extend(rows.enumerate().filter(|r| matches!(r.1.what, What::Title(..))).map(|r| start + r.0));
-        }
-        v
+        self.marks.iter().filter(|m| m.part.is_some()).map(|m| m.row).collect()
     }
 
     /// The next row with the searched text, from the last match or the top of the screen on. Goes round at the ends.
@@ -293,13 +397,18 @@ impl Feed {
             starts.push((t.id, row));
             let e = self.rows_of(t, w);
             for (k, r) in e.rows.iter().flat_map(|v| v.iter().take_while(|r| r.at < upto)).enumerate() {
-                if matches!(r.what, What::Text(..)) && line(t, e, r, upto, w).to_string().to_lowercase().contains(&q) {
-                    all.push((row, (t.id, k)));
+                if matches!(r.what, What::Text(..))
+                    && let s = line(t, e, r, upto, w, 0).to_string().to_lowercase()
+                    && let Some(at) = s.find(&q)
+                {
+                    let slides = matches!(r.what, What::Text(out, i, n) if e.parts[out as usize][i].1.rows[n].slides.is_some());
+                    all.push((row, (t.id, k), if slides { s[..at + q.len()].width() } else { 0 }));
                 }
                 row += 1;
             }
         }
         self.missed = all.is_empty();
+        self.matches = all.iter().map(|m| m.1).collect();
         if self.missed {
             self.hit = None;
             return None;
@@ -314,6 +423,8 @@ impl Feed {
             (None, true) => all.iter().rposition(|m| m.0 < self.top).unwrap_or(all.len() - 1),
         };
         self.hit = Some((all[i].1, i + 1, all.len()));
+        // far at the side: go there too
+        self.side = if all[i].2 > w { all[i].2.saturating_sub(w * 2 / 3) } else { 0 };
         Some(all[i].0)
     }
 
@@ -323,7 +434,7 @@ impl Feed {
         let e = self.rows.entry(t.id).or_default();
         let mode = |m: Mode| if raw { Mode::Raw } else { m };
         // a picture takes at most a good half of the screen
-        let room = Room { w, rows: (self.size.1 * 3 / 5).clamp(3, 40), cell: self.cell.unwrap_or(Room::default().cell) };
+        let room = Room { w, rows: (self.size.1 * 3 / 5).clamp(3, 40), cell: self.cell.unwrap_or(Room::default().cell), wrap: self.wrap || raw };
         let now = pics::version();
         if e.pics != now {
             e.pics = now;
@@ -337,7 +448,8 @@ impl Feed {
             e.made_for[0] = Some((room, raw, p));
             e.parts[0].clear();
             let mut v = vec![Row { at: 0, what: What::Blank }, Row { at: 0, what: What::Head }];
-            add_rows(&mut v, &mut e.parts[0], 1, false, prompt(t).iter().map(|p| (mode(Mode::of(&p.0, &p.1)), p.1.as_str())), room, false);
+            e.heads[0].clear();
+            add_rows(&mut v, &mut e.heads[0], &mut e.parts[0], 1, false, prompt(t).iter().map(|p| (mode(Mode::of(&p.0, &p.1)), p.1.as_str())), room, false);
             e.rows[0] = v;
         }
         // the answer can change its parts without a new length, so a running one is always looked at
@@ -349,7 +461,8 @@ impl Feed {
             e.made_for[1] = Some((room, raw, p + o));
             let of = |k: Kind| mode(if k == Kind::Tool { Mode::Call } else { Mode::Markdown });
             let mut v = vec![];
-            let at = add_rows(&mut v, &mut e.parts[1], p, true, t.out.iter().map(|o| (of(o.0), o.1.as_str())), room, growing);
+            e.heads[1].clear();
+            let at = add_rows(&mut v, &mut e.heads[1], &mut e.parts[1], p, true, t.out.iter().map(|o| (of(o.0), o.1.as_str())), room, growing);
             if t.end.is_some() && t.state != End::Done {
                 v.push(Row { at, what: What::End });
             }
@@ -360,32 +473,168 @@ impl Feed {
 
     pub fn draw(&mut self, f: &mut Frame, a: Rect, note: &Note, talks: &[Arc<Talk>], now: f64) {
         self.spots.clear();
-        // inside the border, and a space on each side
-        self.size = (a.width.saturating_sub(4) as usize, a.height.saturating_sub(2) as usize);
+        self.links.clear();
+        self.bar = None;
+        self.sign = Rect::ZERO;
         let v = self.sort(talks);
+        let outline = !self.no_outline && !v.is_empty() && a.width >= TEXT + OUTLINE;
+        let [a, side] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(if outline { OUTLINE } else { 0 })]).areas(a);
+        // inside the border, and a space on each side
+        let size = (a.width.saturating_sub(4) as usize, a.height.saturating_sub(2) as usize);
+        if size.0 != self.size.0 {
+            // the matches are on other rows now
+            self.hit = None;
+            self.matches.clear();
+        }
+        self.size = size;
         self.rows.retain(|id, _| v.iter().any(|t| t.id == *id));
         let Some(last) = v.last() else {
             self.starts.clear();
+            self.marks.clear();
             return f.render_widget(Paragraph::new(explain(note)).wrap(Wrap { trim: false }).block(panel("Live".bold())), a);
         };
         // several answers at once: one window each, unless the user looks back
         let writing: Vec<&Arc<Talk>> = v.iter().filter(|t| is_writing(t)).collect();
         let n = writing.len().min((a.height / 6) as usize);
         if n > 1 && self.held.is_none() {
+            // the places in the whole text, for the outline
+            self.text(f, Rect { height: 0, ..a }, &v, Some((last.id, usize::MAX)));
             let areas = Layout::vertical(vec![Constraint::Fill(1); n]).split(a);
             for (t, a) in writing.iter().zip(areas.iter()) {
                 let b = panel(self.title(t, &v, 0, note, now));
                 self.text(f, b.inner(*a), &[(*t).clone()], None);
                 f.render_widget(b, *a);
             }
+            self.outline(f, side, &v, now);
             // `Up` from here starts in the whole text
             (self.cursor, self.top) = (Some((last.id, units(last).0 + units(last).1)), self.follow);
             return;
         }
         let focus = writing.last().copied().unwrap_or(last);
         let b = panel(self.title(focus, &v, talks.len() - v.len(), note, now));
-        self.text(f, b.inner(a), &v, self.cursor.or(Some((last.id, usize::MAX))));
+        let rows = self.text(f, b.inner(a), &v, self.cursor.or(Some((last.id, usize::MAX))));
+        let side_line = self.side_line();
+        self.sign = sign_at(a, &side_line);
+        let b = b.title_bottom(self.place_line(&v, rows, a.width)).title_bottom(side_line.right_aligned());
         f.render_widget(b, a);
+        self.draw_bar(f, a, &v, rows);
+        self.outline(f, side, &v, now);
+    }
+
+    /// The mark of the part that is at the top of the screen, or the last one if the text is followed.
+    fn current(&self) -> Option<usize> {
+        match self.held {
+            None => self.marks.len().checked_sub(1),
+            // the head of a request has an empty row before it
+            Some(_) => self.marks.iter().rposition(|m| m.row <= self.top + m.part.is_none() as usize).or(Some(0)).filter(|_| !self.marks.is_empty()),
+        }
+    }
+
+    /// Where the screen is in the text: the part, the request and the line.
+    fn place_line(&self, v: &[Arc<Talk>], rows: usize, w: u16) -> Line<'static> {
+        let Some(m) = self.current().map(|i| self.marks[i]) else { return "".into() };
+        let mut l = vec![" ".into()];
+        if let Some((out, h)) = m.part {
+            let (n, c) = name(&v[m.talk], out, h.part);
+            l.push(n.to_string().fg(c).bold());
+            l.push("  ".into());
+        }
+        l.push(format!("request {} of {}", m.talk + 1, v.len()).fg(DIM));
+        if rows > self.size.1 && w > 70 {
+            let to = (self.top + self.size.1).min(rows);
+            l.push(format!("  row {to} of {rows}, {}%", to * 100 / rows).fg(DIM));
+        }
+        l.push(" ".into());
+        l.into()
+    }
+
+    /// Shown only if some line goes on at the side.
+    fn side_line(&self) -> Line<'static> {
+        if self.side_most == 0 {
+            return "".into();
+        }
+        let x = self.side.min(self.side_most);
+        let arrow = |on: bool, s: &str| s.to_string().fg(if on { WARN } else { DIM });
+        vec![arrow(x > 0, " ◀ "), format!("column {}", x + 1).fg(DIM), arrow(x < self.side_most, " ▶ ")].into()
+    }
+
+    /// The scroll bar on the right border: the colours of the parts, with a sign where a request
+    /// begins, an error is, or the search found something.
+    fn draw_bar(&mut self, f: &mut Frame, a: Rect, v: &[Arc<Talk>], rows: usize) {
+        let area = Rect::new(a.right().saturating_sub(1), a.y + 1, 1, a.height.saturating_sub(2)).intersection(a);
+        let vis = self.size.1;
+        if rows <= vis || area.is_empty() {
+            return;
+        }
+        let bar = Bar { area, from: self.top, vis, rows };
+        let h = area.height as usize;
+        // for each cell of the bar: its colour and its sign
+        let mut cells = vec![(DIM, "│"); h];
+        let cell = |row: usize| (row * h / rows).min(h - 1);
+        for (i, m) in self.marks.iter().enumerate() {
+            let c = m.part.map_or(DIM, |(out, p)| name(&v[m.talk], out, p.part).1);
+            let to = self.marks.get(i + 1).map_or(rows, |n| n.row);
+            cells[cell(m.row)..=cell(to.max(m.row + 1) - 1)].iter_mut().for_each(|x| x.0 = c);
+        }
+        let (a, b) = bar.thumb();
+        cells[a..b].iter_mut().for_each(|x| x.1 = "█");
+        for m in self.marks.iter().filter(|m| m.part.is_none()) {
+            let bad = matches!(v[m.talk].state, End::Error(_) | End::Cut);
+            let c = &mut cells[cell(m.row)];
+            if bad {
+                *c = (state_colour(&v[m.talk]), "✖");
+            } else if c.1 == "│" {
+                *c = (Color::Reset, "┤");
+            }
+        }
+        for (id, k) in &self.matches {
+            if let Some(s) = self.starts.iter().find(|s| s.0 == *id) {
+                cells[cell(s.1 + k)] = (WARN, "◆");
+            }
+        }
+        for (i, (c, s)) in cells.into_iter().enumerate() {
+            f.buffer_mut()[(area.x, area.y + i as u16)].set_symbol(s).set_fg(c);
+        }
+        self.bar = Some(bar);
+    }
+
+    /// The list of requests and their parts. A click on one leads there.
+    fn outline(&mut self, f: &mut Frame, a: Rect, v: &[Arc<Talk>], now: f64) {
+        if a.width < 10 || a.height < 3 {
+            return;
+        }
+        let b = panel(vec!["Outline".bold(), "  o hides it".fg(DIM)]);
+        let area = b.inner(a);
+        f.render_widget(b, a);
+        let (w, h) = (area.width as usize, area.height as usize);
+        let cur = self.current().unwrap_or(0);
+        let from = cur.saturating_sub(h * 2 / 3).min(self.marks.len().saturating_sub(h));
+        for (y, (i, m)) in self.marks.iter().enumerate().skip(from).take(h).enumerate() {
+            let t = &v[m.talk];
+            let long = |s: f64| if s >= 0.05 { dur(s) } else { String::new() };
+            let (left, c, right) = match m.part {
+                None => {
+                    let who = if t.from.is_empty() { "request" } else { &t.from };
+                    (format!("● {} {who}", &clock(t.start)), state_colour(t), long(t.end.unwrap_or(now) - t.start))
+                }
+                Some((out, p)) => {
+                    let (n, c) = name(t, out, p.part);
+                    let time = time_of(t, out, p.part).map_or(String::new(), long);
+                    (format!("  ▎{n}"), c, format!("{}w {time:>6}", count(p.words as u64)))
+                }
+            };
+            let room = w.saturating_sub(right.width() + 1);
+            let left = shorten(&left, room);
+            let gap = " ".repeat(w.saturating_sub(left.width() + right.width()));
+            let l = if i == cur {
+                Line::from(format!("{left}{gap}{right}")).fg(Color::Black).bg(c)
+            } else {
+                Line::from(vec![left.fg(c), gap.into(), right.fg(DIM)])
+            };
+            let r = Rect::new(area.x, area.y + y as u16, area.width, 1);
+            f.render_widget(l, r);
+            self.links.push((r, m.row));
+        }
     }
 
     fn title(&self, t: &Talk, v: &[Arc<Talk>], waiting: usize, note: &Note, now: f64) -> Vec<Span<'static>> {
@@ -397,7 +646,7 @@ impl Feed {
             (_, None) if part.is_some() => ("reading", PROMPT),
             (_, None) => (if t.streams { "waiting for the first word" } else { "working, the answer comes in one piece" }, PROMPT),
             (_, Some((Kind::Thinking, _))) => ("thinking", Color::Blue),
-            (_, Some((Kind::Answer, _))) => ("writing", GEN),
+            (_, Some((Kind::Answer | Kind::Turn(_), _))) => ("writing", GEN),
             (_, Some((Kind::Tool, _))) => ("calling a tool", WARN),
         };
         let mut s = vec![format!("● {st}").fg(c).bold()];
@@ -433,31 +682,60 @@ impl Feed {
         s
     }
 
-    /// Draws the talks as one text, up to the cursor.
-    fn text(&mut self, f: &mut Frame, a: Rect, v: &[Arc<Talk>], cursor: Option<(u64, usize)>) {
-        let (w, h) = (a.width.saturating_sub(2) as usize, a.height as usize);
-        if w == 0 || h == 0 {
-            return;
+    /// Draws the talks as one text, up to the cursor. Returns the number of its rows.
+    fn text(&mut self, f: &mut Frame, a: Rect, v: &[Arc<Talk>], cursor: Option<(u64, usize)>) -> usize {
+        let (w, h) = (self.size.0, a.height as usize);
+        if w == 0 || self.size.1 == 0 {
+            self.marks.clear();
+            return 0;
         }
         let end = cursor.and_then(|c| v.iter().position(|t| t.id == c.0)).unwrap_or(v.len() - 1);
         // rows of each talk that are shown, and the units up to which they are
         let mut shown = vec![];
+        let mut marks = vec![];
         let (mut n, mut starts) = (0usize, vec![]);
         for (i, t) in v[..=end].iter().enumerate() {
             let upto = cursor.filter(|_| i == end).map_or(usize::MAX, |c| c.1.max(1));
-            let k: usize = self.rows_of(t, w).rows.iter().map(|v| v.partition_point(|r| r.at < upto)).sum();
+            let e = self.rows_of(t, w);
+            let k: [usize; 2] = [0, 1].map(|o| e.rows[o].partition_point(|r| r.at < upto));
+            // an empty row comes first
+            marks.push(Mark { row: n + 1, talk: i, part: None });
+            for (o, before) in [(0, n), (1, n + k[0])] {
+                let seen = e.heads[o].iter().filter(|h| h.row < k[o]);
+                marks.extend(seen.map(|h| Mark { row: before + h.row, talk: i, part: Some((o == 1, *h)) }));
+            }
+            let k = k[0] + k[1];
             starts.push((t.id, n));
             shown.push((n, k, upto));
             n += k;
         }
-        let follow = n.saturating_sub(h);
+        let follow = n.saturating_sub(if cursor.is_some() { self.size.1 } else { h });
         let mut top = follow;
         if cursor.is_some() {
             if let Some((id, row)) = self.held {
                 top = starts.iter().find(|s| s.0 == id).map_or(0, |s| s.1 + row).min(follow);
             }
-            (self.top, self.follow, self.starts) = (top, follow, starts);
+            (self.top, self.follow, self.starts, self.marks) = (top, follow, starts, marks);
         }
+        if h == 0 {
+            return n;
+        }
+        // how far the lines on the screen go on at the side
+        let mut most = 0;
+        for (t, (start, k, _)) in v.iter().zip(&shown) {
+            let (from, to) = (top.saturating_sub(*start).min(*k), (top + h).saturating_sub(*start).min(*k));
+            let e = &self.rows[&t.id];
+            for r in e.rows.iter().flatten().take(to).skip(from) {
+                if let What::Text(out, i, n) = r.what
+                    && let row = &e.parts[out as usize][i].1.rows[n]
+                    && row.slides.is_some()
+                {
+                    most = most.max(row.width(if out { &t.out[i].1 } else { &prompt(t)[i].1 }).saturating_sub(w));
+                }
+            }
+        }
+        self.side_most = most;
+        let x = self.side.min(most);
         let mut lines = vec![];
         let mut strips = vec![];
         for (t, (start, k, upto)) in v.iter().zip(shown) {
@@ -465,6 +743,10 @@ impl Feed {
             let to = (top + h).saturating_sub(start).min(k);
             let e = &self.rows[&t.id];
             for (n, r) in e.rows.iter().flatten().enumerate().take(to).skip(from) {
+                // a colour at the edge tells whose text it is
+                if let What::Title(out, i) | What::Text(out, i, _) = r.what {
+                    f.buffer_mut()[(a.x, a.y + lines.len() as u16)].set_symbol("▎").set_fg(name(t, out, i).1);
+                }
                 if self.hit.is_some_and(|h| h.0 == (t.id, n)) {
                     f.buffer_mut()[(a.x, a.y + lines.len() as u16)].set_symbol("▶").set_fg(WARN);
                 }
@@ -473,7 +755,11 @@ impl Feed {
                 {
                     strips.push((a.y + lines.len() as u16, p.clone()));
                 }
-                lines.push(line(t, e, r, upto, w));
+                let l = line(t, e, r, upto, w, x);
+                if l.width() > w {
+                    f.buffer_mut()[(a.right() - 1, a.y + lines.len() as u16)].set_symbol("›").set_fg(WARN);
+                }
+                lines.push(l);
             }
         }
         f.render_widget(Paragraph::new(lines), Rect::new(a.x + 1, a.y, w as u16, a.height));
@@ -499,7 +785,24 @@ impl Feed {
                 _ => self.spots.push(Spot { pic: s.pic, x: a.x + 1, y, cols, rows: s.rows, from: s.row, count: 1 }),
             }
         }
+        n
     }
+}
+
+/// Where a sign at the right end of the bottom border is.
+pub fn sign_at(panel: Rect, l: &Line) -> Rect {
+    let w = (l.width() as u16).min(panel.width.saturating_sub(2));
+    Rect::new(panel.right().saturating_sub(1 + w), panel.bottom().saturating_sub(1), w, 1)
+}
+
+fn shorten(s: &str, w: usize) -> String {
+    let mut n = 0;
+    s.chars()
+        .take_while(|c| {
+            n += c.width().unwrap_or(0);
+            n <= w
+        })
+        .collect()
 }
 
 /// Marks the searched text where it is on the screen.
@@ -520,9 +823,11 @@ fn mark(b: &mut Buffer, a: Rect, search: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Formats the parts, with what is left of the last time, and lists their rows. Returns the units.
 fn add_rows<'a>(
     v: &mut Vec<Row>,
+    heads: &mut Vec<Head>,
     done: &mut Vec<(Mode, Formatter)>,
     mut at: usize,
     out: bool,
@@ -542,6 +847,7 @@ fn add_rows<'a>(
         }
         let f = &mut done[i].1;
         f.update(s, growing);
+        heads.push(Head { row: v.len(), part: i, words: s.split_ascii_whitespace().count(), lines: s.trim_end().bytes().filter(|&b| b == b'\n').count() + 1 });
         v.push(Row { at, what: What::Title(out, i) });
         v.extend(f.rows.iter().enumerate().map(|(n, r)| Row { at: at + 1 + r.at, what: What::Text(out, i, n) }));
         at += s.len() + 2;
@@ -551,12 +857,8 @@ fn add_rows<'a>(
 }
 
 /// A row as it looks when the text is shown up to `upto`.
-fn line(t: &Talk, e: &Rows, r: &Row, upto: usize, w: usize) -> Line<'static> {
-    let kind = |k: Kind| match k {
-        Kind::Thinking => ("thinking", Color::Blue, Style::new().fg(Color::Gray).italic()),
-        Kind::Answer => ("answer", GEN, Style::new()),
-        Kind::Tool => ("tool call", WARN, Style::new()),
-    };
+fn line(t: &Talk, e: &Rows, r: &Row, upto: usize, w: usize, x: usize) -> Line<'static> {
+    let style = |k: Kind| if k == Kind::Thinking { Style::new().fg(Color::Gray).italic() } else { Style::new() };
     match r.what {
         What::Blank => "".into(),
         What::Head => {
@@ -573,13 +875,24 @@ fn line(t: &Talk, e: &Rows, r: &Row, upto: usize, w: usize) -> Line<'static> {
             Line::from(s + &"━".repeat(n)).fg(DIM)
         }
         What::Title(out, i) => {
-            let (name, c) = if out { (kind(t.out[i].0).0, kind(t.out[i].0).1) } else { (prompt(t)[i].0.as_str(), PROMPT) };
-            Line::from(vec!["── ".fg(DIM), name.to_string().fg(c).bold()])
+            let (n, c) = name(t, out, i);
+            let mut note = String::new();
+            if let Some(h) = e.heads[out as usize].iter().find(|h| h.part == i) {
+                let many = |n: usize, s: &str| format!("{} {s}{}", count(n as u64), if n == 1 { "" } else { "s" });
+                note = format!("  {}, {}", many(h.words, "word"), many(h.lines, "line"));
+            }
+            if let Some(s) = time_of(t, out, i).filter(|s| *s >= 0.05) {
+                note.push_str(&format!(", {}", dur(s)));
+            }
+            if let (true, 0, Some(first), true) = (out, i, t.first, t.streams) {
+                note.push_str(&format!(", began after {}", dur(first - t.start)));
+            }
+            Line::from(vec!["── ".fg(DIM), n.to_string().fg(c).bold(), note.fg(DIM)])
         }
         What::Text(out, i, n) => {
-            let (s, st) = if out { (&t.out[i].1, kind(t.out[i].0).2) } else { (&prompt(t)[i].1, Style::new()) };
+            let (s, st) = if out { (&t.out[i].1, style(t.out[i].0)) } else { (&prompt(t)[i].1, Style::new()) };
             let f = &e.parts[out as usize][i].1.rows[n];
-            f.line(s, f.at.saturating_add(upto - r.at), st)
+            f.line(s, f.at.saturating_add(upto - r.at), st, x)
         }
         What::End => match &t.state {
             End::Error(e) => format!("── error: {e}").fg(BAD).into(),
@@ -704,7 +1017,7 @@ mod tests {
     fn words_come_bit_by_bit() {
         let mut s = Screen::new(vec![talk(1, vec![(Kind::Answer, "x".into())], vec![], End::Running)]);
         s.say(0, " one two three four five six seven eight nine ten");
-        let len = |t: String| t.lines().find(|l| l.contains("x")).unwrap().trim_matches(['│', ' ']).len();
+        let len = |t: String| t.lines().find(|l| l.contains("x")).unwrap().trim_matches(['│', ' ', '▎']).len();
         let l: Vec<usize> = (0..12).map(|_| len(s.after(0.0))).collect();
         assert!(l.windows(2).all(|p| p[0] <= p[1] && p[1] - p[0] < 15) && l[0] < 20 && l[11] == 50, "{l:?}");
     }
@@ -735,7 +1048,8 @@ mod tests {
         assert!(t.contains("● writing") && t.contains("line199.") && t.contains("for omp/1") && !t.contains("question"), "{t}");
         s.go(Move::Page(-1));
         s.go(Move::Line(-1));
-        let body = |t: String| t.lines().skip(1).map(String::from).collect::<Vec<_>>();
+        // without the scroll bar, which gets shorter
+        let body = |t: String| t.lines().skip(1).take(18).map(|l| l.chars().take(69).collect::<String>()).collect::<Vec<_>>();
         let was = body(s.after(0.0));
         assert!(!was.join("").contains("line199."));
         s.say(1 - 1, &lines("more", 50));
@@ -797,7 +1111,7 @@ mod tests {
         let call = "ls {\"path\": \"/tmp\"}".to_string();
         let mut s = Screen::new(vec![talk(1, vec![(Kind::Answer, ans), (Kind::Tool, call)], vec![("user", "- q".into())], End::Done)]);
         let t = s.after(0.0);
-        for x in ["│ Title ", "Some bold and x² ", "┌─ rust", "│ fn main() {}", "  path: /tmp", "• q"] {
+        for x in ["│▎Title ", "Some bold and x² ", "┌─ rust", "│ fn main() {}", "  path: /tmp", "• q"] {
             assert!(t.contains(x), "{x} in\n{t}");
         }
         assert!(s.feed.key(KeyCode::Char('f')));
@@ -848,7 +1162,7 @@ mod tests {
         let t =
             |id| talk(id, vec![(Kind::Thinking, lines("think", 30)), (Kind::Answer, lines("answer", 30))], vec![("user", format!("question{id}"))], End::Done);
         let mut s = Screen::new(vec![t(1), t(2)]);
-        let top = |s: &mut Screen| s.after(0.0).lines().nth(1).unwrap().trim_matches(['│', ' ']).to_string();
+        let top = |s: &mut Screen| s.after(0.0).lines().nth(1).unwrap().trim_matches(['│', ' ', '▎', '┤', '█']).split("  ").next().unwrap().to_string();
         for (m, x) in [(-1, "── answer"), (-1, "── thinking"), (-1, "── user"), (-1, "── answer"), (1, "── user"), (1, "── thinking")] {
             s.go(Move::Part(m));
             assert_eq!(top(&mut s), x);
@@ -890,6 +1204,49 @@ mod tests {
         s.feed.search = "nowhere".into();
         s.go(Move::Match(1));
         assert!(s.after(0.0).contains("\"nowhere\" not found"));
+    }
+
+    #[test]
+    fn outline_and_bar_lead_to_the_parts() {
+        let t =
+            |id| talk(id, vec![(Kind::Thinking, lines("think", 30)), (Kind::Answer, lines("answer", 30))], vec![("user", format!("question{id}"))], End::Done);
+        let mut s = Screen::new(vec![t(1), t(2)]);
+        s.size = (120, 20);
+        let p = s.after(0.0);
+        for x in ["Outline", "● ", "▎user", "▎thinking", "▎answer", "30w", "request 2 of 2", "100%"] {
+            assert!(p.contains(x), "{x} in\n{p}");
+        }
+        assert!(p.contains('█') && p.contains('┤'), "{p}");
+        // a click on the first answer
+        let y = p.lines().position(|l| l.contains("▎answer  ")).unwrap() as u16;
+        let row = s.feed.link(100, y).unwrap();
+        s.feed.show_row(row);
+        let p = s.after(0.0);
+        assert!(
+            p.lines().nth(1).unwrap().contains("── answer  30 words, 30 lines, 1s") && p.contains("answer  request 1 of 2") && p.contains("30w     1s"),
+            "{p}"
+        );
+        assert!(s.feed.key(KeyCode::Char('o')) && !s.after(0.0).contains("Outline"));
+    }
+
+    #[test]
+    fn long_code_goes_on_at_the_side() {
+        let code = format!("words\n```rust\nlet a = \"{}END\";\nlet b = 1;\n```\n", "x".repeat(100));
+        let mut s = Screen::new(vec![talk(1, vec![(Kind::Answer, code)], vec![], End::Done)]);
+        let t = s.after(0.0);
+        assert!(t.contains("column 1 ▶") && t.contains('›') && !t.contains("END") && t.contains("└─ 2 lines"), "{t}");
+        s.go(Move::Side(isize::MAX));
+        let t = s.after(0.0);
+        assert!(t.contains("xxEND\";") && t.contains("words") && t.contains("│▎│ ") && !t.contains("let b") && !t.contains('›'), "{t}");
+        s.go(Move::Side(isize::MIN));
+        assert!(s.after(0.0).contains("let b"));
+        // the search goes there by itself
+        s.feed.search = "end".into();
+        s.go(Move::Match(1));
+        assert!(s.after(0.0).contains("END"));
+        s.feed.key(KeyCode::Char('w'));
+        let t = s.after(0.0);
+        assert!(t.contains("END") && t.contains("let b") && !t.contains("column"), "{t}");
     }
 
     #[test]

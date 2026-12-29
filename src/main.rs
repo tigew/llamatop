@@ -18,9 +18,11 @@ mod server;
 mod sharp;
 mod system;
 mod tap;
+mod template;
 mod ui;
 
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::event::{self, DisableMouseCapture, Event, KeyEventKind};
+use ratatui::crossterm::style::Print;
 use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use ratatui::crossterm::{execute, queue};
 use server::Server;
@@ -46,6 +48,7 @@ Options:
       --snapshot [WxH]     print one picture of the screen as text and exit (default 140x45)
       --tab N              tab to start on, 1 to 5
       --no-live            do not read the text that goes through the servers (the Live tab)
+      --no-mouse           leave the mouse to the terminal (or press m)
   -h, --help               this text
   -V, --version            version
 ";
@@ -60,6 +63,7 @@ struct Opts {
     api_key: Option<String>,
     only_urls: bool,
     no_live: bool,
+    no_mouse: bool,
     snapshot: Option<(u16, u16)>,
     tab: usize,
     urls: Vec<String>,
@@ -88,6 +92,7 @@ fn parse_opts(args: impl Iterator<Item = String>) -> Result<Option<Opts>, String
             }
             "-k" | "--api-key" => o.api_key = Some(val("--api-key")?),
             "--only-urls" => o.only_urls = true,
+            "--no-mouse" => o.no_mouse = true,
             "--no-live" => o.no_live = true,
             "--tab" => match val("--tab")?.parse() {
                 Ok(n @ 1..=5) => o.tab = n - 1,
@@ -198,6 +203,7 @@ fn main() -> io::Result<()> {
         thread::spawn(move || sampler(s, k, local, live, interval));
     }
     let mut app = ui::App::new(o.tab, o.interval);
+    app.mouse = !o.no_mouse;
     let r = match o.snapshot {
         Some((w, h)) => {
             thread::sleep(Duration::from_secs(4).max(interval * 3));
@@ -216,8 +222,18 @@ fn main() -> io::Result<()> {
     r
 }
 
+/// Clicks, the wheel, and moves with a button held down. Not every move, as crossterm would ask for.
+const MOUSE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+
 fn run(shared: &Mutex<Shared>, app: &mut ui::App) -> io::Result<()> {
     let mut term = ratatui::try_init()?;
+    // the terminal gets its mouse back after a crash too
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+        hook(p);
+    }));
+    let mut mouse = false;
     app.set_sharp(sharp::supported());
     let mut sharp = sharp::Sharp::default();
     let mut size = term.size()?;
@@ -229,6 +245,10 @@ fn run(shared: &Mutex<Shared>, app: &mut ui::App) -> io::Result<()> {
                 next = Instant::now() + Duration::from_millis(500);
             }
             app.update_live(shared);
+            if mouse != app.mouse {
+                mouse = app.mouse;
+                if mouse { execute!(io::stdout(), Print(MOUSE))? } else { execute!(io::stdout(), DisableMouseCapture)? }
+            }
             // text and pictures move together, where the terminal can do that
             queue!(io::stdout(), BeginSynchronizedUpdate)?;
             let area = term.draw(|f| ui::draw(f, app))?.area.as_size();
@@ -239,17 +259,22 @@ fn run(shared: &Mutex<Shared>, app: &mut ui::App) -> io::Result<()> {
             if app.is_live() {
                 wait = wait.min(Duration::from_millis(50));
             }
-            if event::poll(wait)? {
-                match event::read()? {
-                    Event::Key(k) if k.kind != KeyEventKind::Release && app.key(k, shared) => {
-                        return Ok(());
-                    }
-                    _ => {}
+            // all that is there, as a wheel sends many at once
+            while event::poll(wait)? {
+                let quit = match event::read()? {
+                    Event::Key(k) => k.kind != KeyEventKind::Release && app.key(k, shared),
+                    Event::Mouse(m) => app.mouse(m, shared),
+                    _ => false,
+                };
+                if quit {
+                    return Ok(());
                 }
+                wait = Duration::ZERO;
             }
         }
     })();
     let _ = sharp.clear(&mut io::stdout());
+    let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     r
 }

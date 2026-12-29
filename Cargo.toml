@@ -1,6 +1,6 @@
 [package]
 name = "llamatop"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Terminal dashboard for llama-server (llama.cpp): speed, slots, requests, GPU and logs"
