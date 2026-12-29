@@ -68,6 +68,8 @@ llamatop --help                   # all options
 
 ## The Live tab
 
+![The Live tab: the thinking and the answer of a model, with a formula, code and a table](docs/live.png)
+
 The text comes from the network traffic between the server and the programs that use it. The server does not notice, which is
 the point: `LLAMA_SERVER_SLOTS_DEBUG` would give the text too, but the server has to prepare it between two tokens.
 
