@@ -1,6 +1,6 @@
 [package]
 name = "llamatop"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Terminal dashboard for llama-server (llama.cpp): speed, slots, requests, GPU and logs"
@@ -20,6 +20,7 @@ ratatui = "0.29"
 serde_json = "1.0.157"
 unicode-width = "0.2"
 ureq = "3"
+wl-clipboard-rs = "0.9.5"
 
 [profile.release]
 lto = "thin"

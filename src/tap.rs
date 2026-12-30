@@ -3,6 +3,7 @@
 //! All of it is a pure function of the packets, which come from the helper llamatop-tap.
 //! Everything here is untrusted and may start in the middle or have holes.
 
+use crate::cache::{self, Change};
 use crate::packet::{self, Segment};
 use crate::template::{Cutter, Named};
 use serde_json::Value;
@@ -52,6 +53,20 @@ pub enum End {
     Error(String),
 }
 
+/// A message: (role, text). Requests that have the same one share it.
+pub type Msg = Arc<(String, String)>;
+
+/// Token counts and times, from the end of the answer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Usage {
+    /// tokens of the prompt that came from the cache, and that had to be read
+    pub cached: u64,
+    pub read: u64,
+    pub read_ms: f64,
+    pub wrote: u64,
+    pub wrote_ms: f64,
+}
+
 /// One request and what came back.
 #[derive(Clone, Debug)]
 pub struct Talk {
@@ -64,9 +79,14 @@ pub struct Talk {
     pub state: End,
     /// (role, text), without what an earlier request already had. None if the request was not
     /// seen or not readable.
-    pub prompt: Option<Arc<Vec<(String, String)>>>,
+    pub prompt: Option<Arc<Vec<Msg>>>,
     /// messages left out of `prompt` at its start, and their length
     pub known: (usize, usize),
+    /// the whole prompt
+    pub all: Arc<Vec<Msg>>,
+    /// how it differs from the earlier request that is most like it
+    pub change: Option<Change>,
+    pub usage: Option<Usage>,
     /// one number for each message, the left out ones included
     keys: Arc<Vec<u64>>,
     pub streams: bool,
@@ -203,13 +223,17 @@ impl Tap {
     }
 
     fn begin(&mut self, from: String, prompt: Option<Vec<(String, String)>>, streams: bool, now: f64) -> u64 {
-        let mut prompt = prompt;
-        let (mut keys, mut known) = (vec![], (0, 0));
-        if let Some(p) = &mut prompt {
-            keys = p.iter().map(key_of).collect();
-            let n = self.seen_before(p, &keys);
-            known = (n, p.drain(..n).map(|m| m.1.len()).sum());
-        }
+        let seen = prompt.is_some();
+        let prompt = prompt.unwrap_or_default();
+        let keys: Vec<u64> = prompt.iter().map(key_of).collect();
+        let n = self.seen_before(&prompt, &keys);
+        // what an earlier request has too is kept only once
+        let old: HashMap<u64, &Msg> = self.talks.iter().flat_map(|t| t.keys.iter().copied().zip(t.all.iter())).collect();
+        let share = |(m, k): ((String, String), &u64)| match old.get(k) {
+            Some(o) if *o.as_ref() == m => Arc::clone(o),
+            _ => Arc::new(m),
+        };
+        let all: Vec<Msg> = prompt.into_iter().zip(&keys).map(share).collect();
         self.next_id += 1;
         self.talks.push_back(Arc::new(Talk {
             id: self.next_id,
@@ -218,15 +242,30 @@ impl Tap {
             first: None,
             end: None,
             state: End::Running,
-            prompt: prompt.map(Arc::new),
+            prompt: seen.then(|| Arc::new(all[n..].to_vec())),
             streams,
             out: vec![],
             when: vec![],
             cutter: None,
-            known,
+            known: (n, all[..n].iter().map(|m| m.1.len()).sum()),
+            change: self.nearest(&all).map(|t| cache::compare(t, &all)),
+            usage: None,
             keys: Arc::new(keys),
+            all: Arc::new(all),
         }));
         self.next_id
+    }
+
+    /// The earlier request that has the longest beginning in common with this prompt. The last one
+    /// if there are several.
+    fn nearest(&self, new: &[Msg]) -> Option<&Talk> {
+        let common = |t: &Talk| {
+            let n = t.all.iter().zip(new).take_while(|(a, b)| a == b).count();
+            let more =
+                t.all.get(n).zip(new.get(n)).filter(|(a, b)| a.0 == b.0).map_or(0, |(a, b)| a.1.bytes().zip(b.1.bytes()).take_while(|(a, b)| a == b).count());
+            (new[..n].iter().map(|m| m.1.len()).sum::<usize>() + more, t.id)
+        };
+        self.talks.iter().filter(|t| !t.all.is_empty() && !new.is_empty()).max_by_key(|t| common(t)).map(|t| &**t)
     }
 
     /// Programs send the whole conversation each time. This counts the messages at the start that
@@ -277,6 +316,7 @@ impl Tap {
                     }
                 };
                 self.write(id, parts, now);
+                self.count(id, &v);
                 match v["error"]["message"].as_str() {
                     Some(m) => self.finish(key, End::Error(crate::logs::sanitize(m)), now),
                     None if last => self.finish(key, End::Done, now),
@@ -300,6 +340,7 @@ impl Tap {
                 let mut parts = vec![];
                 output_of(&v, &mut parts);
                 self.write(id, parts, now);
+                self.count(id, &v);
                 let msg = v["error"]["message"].as_str().or(v["error"].as_str()).unwrap_or("the server refused the request");
                 self.finish(key, if ok { End::Done } else { End::Error(crate::logs::sanitize(msg)) }, now);
             }
@@ -311,6 +352,16 @@ impl Tap {
         if let Some(id) = self.conns.get_mut(&key).and_then(|c| c.talk.take()) {
             self.end(id, state, now);
         }
+    }
+
+    fn count(&mut self, id: u64, v: &Value) {
+        let Some(mut u) = usage_of(v) else { return };
+        let Some(t) = self.talks.iter_mut().find(|t| t.id == id).map(Arc::make_mut) else { return };
+        if let Some(old) = t.usage.take().filter(|_| u.cached + u.read == 0) {
+            // the Anthropic form tells one half at the start and the other at the end
+            u = Usage { wrote: u.wrote, ..old };
+        }
+        t.usage = Some(u);
     }
 
     fn write(&mut self, id: u64, parts: Vec<(Kind, String)>, now: f64) {
@@ -804,6 +855,30 @@ fn picture_of(v: &Value) -> Option<String> {
     url.or_else(|| data.iter().find_map(|d| d.as_str()).map(crate::pics::add))
 }
 
+/// The token counts in an event or an answer: those of llama-server itself, or the usual ones.
+fn usage_of(v: &Value) -> Option<Usage> {
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let t = &v["timings"];
+    if t["prompt_n"].is_u64() {
+        let ms = |v: &Value| v.as_f64().unwrap_or(0.0).max(0.0);
+        return Some(Usage {
+            cached: n(&t["cache_n"]),
+            read: n(&t["prompt_n"]),
+            read_ms: ms(&t["prompt_ms"]),
+            wrote: n(&t["predicted_n"]),
+            wrote_ms: ms(&t["predicted_ms"]),
+        });
+    }
+    let u = [&v["usage"], &v["response"]["usage"], &v["message"]["usage"]].into_iter().find(|u| u.is_object())?;
+    let wrote = n(&u["completion_tokens"]).max(n(&u["output_tokens"]));
+    let part = n(&u["prompt_tokens_details"]["cached_tokens"]).max(n(&u["input_tokens_details"]["cached_tokens"]));
+    let (cached, read) = match u["cache_read_input_tokens"].as_u64() {
+        Some(c) => (c, n(&u["input_tokens"])),
+        None => (part, n(&u["prompt_tokens"]).max(n(&u["input_tokens"])).saturating_sub(part)),
+    };
+    Some(Usage { cached, read, wrote, ..Default::default() })
+}
+
 /// New text in one event of a stream, or in a whole answer. True if nothing follows.
 fn output_of(v: &Value, out: &mut Vec<(Kind, String)>) -> bool {
     let mut add = |k: Kind, t: &Value| {
@@ -869,7 +944,7 @@ pub mod tests {
 
     pub fn talk(id: u64, out: Vec<(Kind, String)>, prompt: Vec<(&str, String)>, state: End) -> Arc<Talk> {
         let end = (state != End::Running).then_some(2.0);
-        let prompt = Some(Arc::new(prompt.into_iter().map(|p| (p.0.to_string(), p.1)).collect()));
+        let prompt: Arc<Vec<Msg>> = Arc::new(prompt.into_iter().map(|p| Arc::new((p.0.to_string(), p.1))).collect());
         Arc::new(Talk {
             id,
             from: "omp/1".into(),
@@ -877,7 +952,10 @@ pub mod tests {
             first: (!out.is_empty()).then_some(1.5),
             end,
             state,
-            prompt,
+            all: prompt.clone(),
+            prompt: Some(prompt),
+            change: None,
+            usage: None,
             streams: true,
             when: out.iter().enumerate().map(|(i, _)| (1.5 + i as f64, 2.5 + i as f64)).collect(),
             out,
@@ -984,7 +1062,10 @@ pub mod tests {
         w.answer(b"0\r\n\r\n");
         l.extend([m("assistant", "first"), m("user", "two")]);
         w.post("/v1/chat/completions", ask(&l));
-        assert_eq!((w.last().prompt.as_ref().unwrap().to_vec(), w.last().known), (vec![("user".into(), "two".into())], (3, 9)));
+        assert_eq!((w.last().prompt.as_ref().unwrap().to_vec(), w.last().known), (vec![Arc::new(("user".into(), "two".into()))], (3, 9)));
+        let (a, b) = (&w.tap.talks[0], w.last());
+        assert!(b.all.len() == 4 && Arc::ptr_eq(&a.all[1], &b.all[1]));
+        assert_eq!(b.change.as_ref().unwrap().why, cache::Why::Grew(cache::Answer::Same));
         // sent again: the last message still shows
         w.post("/v1/chat/completions", ask(&l));
         assert_eq!((w.last().prompt.as_ref().unwrap().len(), w.last().known.0), (1, 3));
@@ -994,6 +1075,23 @@ pub mod tests {
         let mut next = Tap::default();
         next.inherit(&w.tap);
         assert_eq!((next.talks.len(), next.begin(String::new(), None, true, 0.0)), (3, 5));
+    }
+
+    #[test]
+    fn token_counts() {
+        let t = json!({"choices": [], "usage": {"prompt_tokens": 9}, "timings": {"cache_n": 5, "prompt_n": 4, "prompt_ms": 2.5, "predicted_n": 3, "predicted_ms": 6}});
+        assert_eq!(usage_of(&t), Some(Usage { cached: 5, read: 4, read_ms: 2.5, wrote: 3, wrote_ms: 6.0 }));
+        let u = |v: Value| usage_of(&v).map(|u| (u.cached, u.read, u.wrote));
+        assert_eq!(u(json!({"usage": {"prompt_tokens": 9, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 5}}})), Some((5, 4, 2)));
+        assert_eq!(u(json!({"response": {"usage": {"input_tokens": 9, "output_tokens": 2, "input_tokens_details": {"cached_tokens": 5}}}})), Some((5, 4, 2)));
+        assert_eq!((u(json!({"content": "a"})), u(json!({"usage": null, "timings": 3}))), (None, None));
+        let mut w = Wire::new();
+        w.post("/v1/messages", json!({"messages": [{"role": "user", "content": "a"}]}));
+        w.sse_head();
+        w.event(r#"{"type":"message_start","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":5,"output_tokens":0}}}"#);
+        w.event(r#"{"type":"message_delta","delta":{},"usage":{"output_tokens":7}}"#);
+        w.event(r#"{"type":"message_stop"}"#);
+        assert_eq!(w.last().usage, Some(Usage { cached: 5, read: 4, wrote: 7, ..Default::default() }));
     }
 
     #[test]
@@ -1051,7 +1149,7 @@ pub mod tests {
             "/v1/messages",
             json!({"system": [{"type": "text", "text": "S"}], "messages": [{"role": "user", "content": [{"type": "tool_result", "content": "42"}]}]}),
         );
-        assert_eq!(**w.last().prompt.as_ref().unwrap(), [("system".into(), "S".into()), ("user".into(), "42".into())]);
+        assert_eq!(**w.last().prompt.as_ref().unwrap(), [Arc::new(("system".into(), "S".into())), Arc::new(("user".into(), "42".into()))]);
         w.sse_head();
         w.event(r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"a"}}"#);
         w.event(r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"b"}}"#);

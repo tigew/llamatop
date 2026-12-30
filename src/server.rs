@@ -4,6 +4,7 @@
 //! idle timer (`--sleep-idle-seconds` and the like) and wakes a sleeping server. So it is polled
 //! only while something else (log, CPU use, metrics) says that the server works.
 
+use crate::history::Setup;
 use crate::logs::{LogState, Req};
 use crate::system::{self, Proc, ProcSampler};
 use crate::tap::{Note, Tap};
@@ -79,6 +80,8 @@ pub struct Live {
     pub prompt_hist: VecDeque<f32>,
     pub last_tick: f64,
     last_count: u64,
+    /// finished requests that `finished` gave away
+    recorded: u64,
 }
 
 pub struct Server {
@@ -167,6 +170,42 @@ impl Server {
                 fill_back(&mut l.prompt_hist, (now - r.start) / (now - last), r.prompt_ms / 1000.0 / (now - last), tps as f32);
             }
         }
+    }
+
+    /// The requests that ended since the last call, with what the server is, for the history.
+    pub fn finished(&self) -> Option<(Setup, Vec<Req>)> {
+        let mut l = self.live.lock().unwrap();
+        let l = &mut *l;
+        // the model and the build are not known yet
+        if l.props.is_null() {
+            return None;
+        }
+        let count = l.log.totals.requests;
+        if count < l.recorded {
+            // the log began anew
+            l.recorded = 0;
+        }
+        let mut new: Vec<Req> = l.log.done.iter().rev().take(count.saturating_sub(l.recorded) as usize).rev().cloned().collect();
+        l.recorded = count;
+        if l.log_source.starts_with("none") {
+            // without a log there are the numbers at the end of the answers
+            new.extend(self.tap.lock().unwrap().talks.iter().filter_map(|t| {
+                let u = t.usage.as_ref().filter(|u| u.read_ms + u.wrote_ms > 0.0)?;
+                Some(Req {
+                    // unlike the number of any task
+                    task: -(t.start * 1000.0) as i64,
+                    start: t.start,
+                    end: Some(t.end?),
+                    cached: Some(u.cached),
+                    prompt_tok: u.read,
+                    prompt_ms: u.read_ms,
+                    gen_tok: u.wrote,
+                    gen_ms: u.wrote_ms,
+                    ..Default::default()
+                })
+            }));
+        }
+        (!new.is_empty()).then(|| (Setup::of(&self.info, &l.props, crate::ui::model_name(&self.info, &l.props)), new))
     }
 
     fn http_loop(&self, interval: Duration) {
@@ -373,7 +412,14 @@ impl Server {
     }
 
     fn follow_file(&self, path: &PathBuf) {
-        let Ok(mut f) = fs::File::open(path) else { return };
+        // a server that has just started may not have made its log yet
+        let mut f = loop {
+            match fs::File::open(path) {
+                Ok(f) => break f,
+                Err(_) if self.stop.load(Relaxed) => return,
+                Err(_) => thread::sleep(Duration::from_millis(200)),
+            }
+        };
         let len = f.metadata().map_or(0, |m| m.len());
         let mut pos = len.saturating_sub(LOG_TAIL);
         let mut skip_first = pos > 0;
@@ -696,6 +742,35 @@ mod tests {
         assert_eq!(base_url("/tmp/a.sock", "1", false), None);
         assert_eq!(remote("box:80/", None).base.unwrap(), "http://box:80");
         assert!(is_secret("--api-key") && is_secret("HF_TOKEN") && !is_secret("LLAMA_TOKEN_CACHE"));
+    }
+
+    #[test]
+    fn a_log_that_comes_later() {
+        let path = std::env::temp_dir().join(format!("llamatop-late-{}.log", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let s = Arc::new(Server {
+            info: Info::default(),
+            live: Mutex::default(),
+            refresh: false.into(),
+            stop: false.into(),
+            journal: Mutex::new(None),
+            helper: Mutex::new(None),
+            tap: Mutex::default(),
+        });
+        let (a, p) = (s.clone(), path.clone());
+        let t = thread::spawn(move || a.follow_file(&p));
+        thread::sleep(Duration::from_millis(100));
+        fs::write(&path, crate::logs::tests::FULL).unwrap();
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(50));
+            if s.live.lock().unwrap().log.totals.requests > 0 {
+                break;
+            }
+        }
+        s.stop();
+        t.join().unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(s.live.lock().unwrap().log.totals.requests > 0);
     }
 
     #[test]

@@ -3,10 +3,10 @@
 //! Nothing on it is ever replaced. A cursor runs along the text and shows it bit by bit, so that a
 //! block that arrives in one piece scrolls by instead of jumping in.
 
-use crate::format::{Formatter, Mode, Room};
+use crate::format::{Code, Formatter, Mode, Room, code_blocks};
 use crate::pics;
 use crate::sharp::Spot;
-use crate::tap::{End, Kind, Note, Talk};
+use crate::tap::{End, Kind, Msg, Note, Talk};
 use crate::ui::{BAD, Bar, DIM, GEN, OK, PROMPT, WARN, clock, count, dur, panel};
 use ratatui::crossterm::event::KeyCode;
 use ratatui::prelude::*;
@@ -41,6 +41,8 @@ struct Row {
 enum What {
     Blank,
     Head,
+    /// a lot was read that an earlier request had already
+    Reread,
     /// heading of a part: (it is output, number of the part)
     Title(bool, usize),
     /// (it is output, number of the part, number of its row)
@@ -62,6 +64,17 @@ pub enum Move {
     Match(isize),
     /// columns to the side, for long lines
     Side(isize),
+}
+
+/// What goes to the clipboard.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Take {
+    /// the piece of code on the screen, or the last one
+    Code,
+    /// the message, thinking or answer that is marked in the outline
+    Part,
+    /// what is at this place of the screen: code, or else the part
+    At(u16, u16),
 }
 
 /// the outline at the side, and the least room for text that it leaves
@@ -116,6 +129,10 @@ pub struct Feed {
     /// from the last drawing, for the mouse
     pub bar: Option<Bar>,
     links: Vec<(Rect, usize)>,
+    /// where the text is
+    area: Rect,
+    /// requests whose model goes round in circles, and how
+    pub loops: HashMap<u64, String>,
     /// the sign for the columns, on the border at the bottom
     pub sign: Rect,
 }
@@ -146,6 +163,8 @@ struct Rows {
     made_for: [Option<(Room, bool, usize)>; 2],
     /// the pictures were in this state
     pics: u64,
+    /// for `What::Reread`
+    reread: Option<String>,
     parts: [Vec<(Mode, Formatter)>; 2],
     rows: [Vec<Row>; 2],
     heads: [Vec<Head>; 2],
@@ -186,8 +205,29 @@ fn state_colour(t: &Talk) -> Color {
     }
 }
 
-fn prompt(t: &Talk) -> &[(String, String)] {
+fn prompt(t: &Talk) -> &[Msg] {
     t.prompt.as_ref().map_or(&[], |p| p.as_slice())
+}
+
+/// How a part is shown.
+fn mode(t: &Talk, out: bool, i: usize) -> Mode {
+    if out {
+        if t.out[i].0 == Kind::Tool { Mode::Call } else { Mode::Markdown }
+    } else {
+        let m = &prompt(t)[i];
+        Mode::of(&m.0, &m.1)
+    }
+}
+
+fn text_of(t: &Talk, out: bool, i: usize) -> &str {
+    if out { &t.out[i].1 } else { &prompt(t)[i].1 }
+}
+
+/// One line, if the server had to read much of the prompt once more.
+fn reread(t: &Talk) -> Option<String> {
+    let v = crate::cache::verdict(t.change.as_ref()?, t.usage.as_ref());
+    let n = t.usage.as_ref().map_or(String::new(), |u| format!("{} of {} tokens ", count(u.read), count(u.cached + u.read)));
+    v.bad.then(|| format!("↻ {n}read again: {}", v.text))
 }
 
 /// The length of a talk: 1 for its head, and for each part its text and 2 more.
@@ -203,7 +243,7 @@ fn limit(t: &Talk, part: Option<f64>) -> usize {
     let total = t.known.1 + prompt(t).iter().map(|p| p.1.len()).sum::<usize>();
     let mut left = ((total as f64 * x) as usize).saturating_sub(t.known.1);
     let mut u = 1;
-    for (_, s) in prompt(t).iter().filter(|p| !p.1.is_empty()) {
+    for s in prompt(t).iter().map(|p| &p.1).filter(|s| !s.is_empty()) {
         if left < s.len() {
             return if left == 0 { u } else { u + 1 + left };
         }
@@ -380,6 +420,58 @@ impl Feed {
         self.place(to, back);
     }
 
+    /// The request at the top of the screen.
+    pub fn talk<'a>(&self, talks: &'a [Arc<Talk>]) -> Option<&'a Arc<Talk>> {
+        let id = *self.order.get(self.marks[self.current()?].talk)?;
+        talks.iter().find(|t| t.id == id)
+    }
+
+    /// What to copy, and its name.
+    pub fn take(&self, what: Take, talks: &[Arc<Talk>]) -> Option<(String, String)> {
+        let of = |m: &Mark| {
+            let (out, h) = m.part?;
+            let t = talks.iter().find(|t| Some(&t.id) == self.order.get(m.talk))?;
+            Some((t, out, h.part))
+        };
+        let whole = |i: usize| {
+            let (t, out, n) = of(&self.marks[i])?;
+            let s = crate::save::no_pictures(text_of(t, out, n)).trim().to_string();
+            Some((s, format!("the text of \"{}\"", name(t, out, n).0)))
+        };
+        // the code of a part, with its first and last row
+        let code = |i: usize| -> Vec<(usize, usize, Code)> {
+            let Some((t, out, n)) = of(&self.marks[i]) else { return vec![] };
+            let Some(f) = self.rows.get(&t.id).and_then(|e| e.parts[out as usize].get(n)) else { return vec![] };
+            let row = |b: usize| self.marks[i].row + f.1.rows.partition_point(|r| r.at <= b).max(1);
+            code_blocks(text_of(t, out, n), mode(t, out, n)).into_iter().map(|c| (row(c.a), row(c.b.max(c.a + 1) - 1), c)).collect()
+        };
+        let named = |c: Code| {
+            let n = c.text.lines().count();
+            (c.text, format!("{n} line{} of code", if n == 1 { "" } else { "s" }))
+        };
+        let (top, end) = (self.top, self.top + self.size.1);
+        let here = self.current()?;
+        match what {
+            Take::Part => {
+                let i = (here..self.marks.len()).find(|&i| self.marks[i].part.is_some())?;
+                whole(i)
+            }
+            Take::At(x, y) => {
+                let row = top + y.checked_sub(self.area.y).filter(|_| self.area.contains((x, y).into()))? as usize;
+                let i = self.marks.iter().rposition(|m| m.row <= row)?;
+                code(i).into_iter().find(|c| (c.0..=c.1).contains(&row)).map(|c| named(c.2)).or_else(|| whole(i))
+            }
+            Take::Code => {
+                // the descriptions of the tools are JSON, but nobody means those
+                let code = |i: usize| if of(&self.marks[i]).is_some_and(|(t, out, n)| name(t, out, n).0 == "tools") { vec![] } else { code(i) };
+                let seen = || (here..self.marks.len()).take_while(|&i| self.marks[i].row < end).flat_map(code).find(|c| c.1 >= top && c.0 < end);
+                let on_screen = if self.held.is_some() { seen() } else { None };
+                let before = || (0..=here).rev().find_map(|i| code(i).into_iter().rfind(|c| c.0 < end));
+                on_screen.or_else(before).map(|c| named(c.2))
+            }
+        }
+    }
+
     /// The rows with a heading of a part.
     fn parts(&self) -> Vec<usize> {
         self.marks.iter().filter(|m| m.part.is_some()).map(|m| m.row).collect()
@@ -432,7 +524,12 @@ impl Feed {
         let (p, o) = units(t);
         let raw = self.raw;
         let e = self.rows.entry(t.id).or_default();
-        let mode = |m: Mode| if raw { Mode::Raw } else { m };
+        let look = |out: bool, i: usize| if raw { Mode::Raw } else { mode(t, out, i) };
+        let again = reread(t);
+        if e.reread != again {
+            e.reread = again;
+            e.made_for[0] = None;
+        }
         // a picture takes at most a good half of the screen
         let room = Room { w, rows: (self.size.1 * 3 / 5).clamp(3, 40), cell: self.cell.unwrap_or(Room::default().cell), wrap: self.wrap || raw };
         let now = pics::version();
@@ -448,8 +545,20 @@ impl Feed {
             e.made_for[0] = Some((room, raw, p));
             e.parts[0].clear();
             let mut v = vec![Row { at: 0, what: What::Blank }, Row { at: 0, what: What::Head }];
+            if e.reread.is_some() {
+                v.push(Row { at: 0, what: What::Reread });
+            }
             e.heads[0].clear();
-            add_rows(&mut v, &mut e.heads[0], &mut e.parts[0], 1, false, prompt(t).iter().map(|p| (mode(Mode::of(&p.0, &p.1)), p.1.as_str())), room, false);
+            add_rows(
+                &mut v,
+                &mut e.heads[0],
+                &mut e.parts[0],
+                1,
+                false,
+                prompt(t).iter().enumerate().map(|(i, p)| (look(false, i), p.1.as_str())),
+                room,
+                false,
+            );
             e.rows[0] = v;
         }
         // the answer can change its parts without a new length, so a running one is always looked at
@@ -459,10 +568,18 @@ impl Feed {
                 e.parts[1].clear();
             }
             e.made_for[1] = Some((room, raw, p + o));
-            let of = |k: Kind| mode(if k == Kind::Tool { Mode::Call } else { Mode::Markdown });
             let mut v = vec![];
             e.heads[1].clear();
-            let at = add_rows(&mut v, &mut e.heads[1], &mut e.parts[1], p, true, t.out.iter().map(|o| (of(o.0), o.1.as_str())), room, growing);
+            let at = add_rows(
+                &mut v,
+                &mut e.heads[1],
+                &mut e.parts[1],
+                p,
+                true,
+                t.out.iter().enumerate().map(|(i, o)| (look(true, i), o.1.as_str())),
+                room,
+                growing,
+            );
             if t.end.is_some() && t.state != End::Done {
                 v.push(Row { at, what: What::End });
             }
@@ -475,7 +592,7 @@ impl Feed {
         self.spots.clear();
         self.links.clear();
         self.bar = None;
-        self.sign = Rect::ZERO;
+        (self.sign, self.area) = (Rect::ZERO, Rect::ZERO);
         let v = self.sort(talks);
         let outline = !self.no_outline && !v.is_empty() && a.width >= TEXT + OUTLINE;
         let [a, side] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(if outline { OUTLINE } else { 0 })]).areas(a);
@@ -513,6 +630,7 @@ impl Feed {
         let focus = writing.last().copied().unwrap_or(last);
         let b = panel(self.title(focus, &v, talks.len() - v.len(), note, now));
         let rows = self.text(f, b.inner(a), &v, self.cursor.or(Some((last.id, usize::MAX))));
+        self.area = b.inner(a);
         let side_line = self.side_line();
         self.sign = sign_at(a, &side_line);
         let b = b.title_bottom(self.place_line(&v, rows, a.width)).title_bottom(side_line.right_aligned());
@@ -656,6 +774,9 @@ impl Feed {
         s.push(format!("  {}", dur(t.end.unwrap_or(now) - t.start)).into());
         if !t.from.is_empty() {
             s.push(format!("  for {}", t.from).fg(DIM));
+        }
+        if let Some(how) = self.loops.get(&t.id) {
+            s.push(format!("  goes round in circles: {how}").fg(BAD).bold());
         }
         if self.raw {
             s.push("  raw text, f formats it".fg(WARN));
@@ -874,6 +995,7 @@ fn line(t: &Talk, e: &Rows, r: &Row, upto: usize, w: usize, x: usize) -> Line<'s
             let n = w.saturating_sub(s.width());
             Line::from(s + &"━".repeat(n)).fg(DIM)
         }
+        What::Reread => e.reread.clone().unwrap_or_default().fg(WARN).into(),
         What::Title(out, i) => {
             let (n, c) = name(t, out, i);
             let mut note = String::new();
@@ -899,6 +1021,11 @@ fn line(t: &Talk, e: &Rows, r: &Row, upto: usize, w: usize, x: usize) -> Line<'s
             _ => "── stopped early".fg(WARN).into(),
         },
     }
+}
+
+/// What is missing for a tab that shows the traffic.
+pub fn explain_to(f: &mut Frame, a: Rect, title: &'static str, n: &Note) {
+    f.render_widget(Paragraph::new(explain(n)).wrap(Wrap { trim: false }).block(panel(title.bold())), a);
 }
 
 fn explain(n: &Note) -> Vec<Line<'static>> {
@@ -1253,5 +1380,58 @@ mod tests {
     fn asks_for_the_permission() {
         let t: String = explain(&Note::NeedsGrant("/a b/llamatop-tap".into())).iter().map(|l| l.to_string()).collect();
         assert!(t.contains("sudo setcap cap_net_raw=ep '/a b/llamatop-tap'"));
+    }
+
+    #[test]
+    fn copies_what_is_meant() {
+        let many = "text\n".repeat(30);
+        let a = talk(
+            1,
+            vec![(Kind::Answer, format!("```sh\nls -l\n```\n{many}\n```py\nx = 1\ny = 2\n```\nend"))],
+            vec![("user", "```c\nint q;\n```".into())],
+            End::Done,
+        );
+        let b = talk(2, vec![(Kind::Tool, "sh {\"command\": \"make\", \"n\": 1}".into())], vec![("user", format!("go\n{}k", pics::MARK))], End::Done);
+        let mut s = Screen::new(vec![a, b]);
+        s.after(0.2);
+        let take = |s: &Screen, w| s.feed.take(w, &s.talks);
+        // the last one while the text is followed
+        assert_eq!(take(&s, Take::Code), Some(("make".into(), "1 line of code".into())));
+        assert_eq!(take(&s, Take::Part).unwrap(), ("sh {\"command\": \"make\", \"n\": 1}".into(), "the text of \"tool call\"".into()));
+        assert_eq!(s.feed.talk(&s.talks).unwrap().id, 2);
+        s.feed.go(Move::Top, &s.talks);
+        let t = s.draw();
+        assert_eq!(take(&s, Take::Code).unwrap().0, "int q;");
+        assert_eq!(s.feed.talk(&s.talks).unwrap().id, 1);
+        // the mouse: code, and the part around it
+        let at = |t: &str, w: &str| Take::At(5, t.lines().position(|l| l.contains(w)).unwrap() as u16);
+        assert_eq!(take(&s, at(&t, "ls -l")).unwrap().0, "ls -l");
+        assert!(take(&s, at(&t, "text")).unwrap().0.ends_with("end"));
+        assert_eq!(take(&s, Take::At(0, 0)), None);
+        // nothing on the screen: the one before
+        s.feed.go(Move::Line(14), &s.talks);
+        s.draw();
+        assert_eq!(take(&s, Take::Code).unwrap().0, "ls -l");
+        s.feed.go(Move::Request(1), &s.talks);
+        s.draw();
+        assert_eq!(Feed::default().take(Take::Code, &[]), None);
+        assert_eq!(crate::save::no_pictures(&s.talks[1].all[0].1), "go\n[image]");
+    }
+
+    #[test]
+    fn tells_why_it_was_read_again() {
+        let mut t = (*talk(1, vec![], vec![("user", "q".into())], End::Done)).clone();
+        t.change = Some(crate::cache::Change {
+            since: 0.0,
+            why: crate::cache::Why::Changed { msg: 0, role: "system".into(), at: 9, was: "a".into(), now: "b".into() },
+            same: 9,
+            all: 60_000,
+        });
+        t.usage = Some(crate::tap::Usage { cached: 4, read: 15_000, ..Default::default() });
+        let mut s = Screen::new(vec![Arc::new(t)]);
+        s.feed.loops.insert(1, "x".into());
+        let d = s.after(0.2);
+        assert!(d.contains("↻ 15.0k of 15.0k tokens read again: the system prompt changed"), "{d}");
+        assert!(d.contains("goes round in circles"), "{d}");
     }
 }

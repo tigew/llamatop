@@ -2,11 +2,13 @@
 
 use crate::Shared;
 use crate::gpu::Gpu;
-use crate::live::{Feed, Move, sign_at};
+use crate::history::Group;
+use crate::live::{Feed, Move, Take, sign_at};
 use crate::logs::{Line as LogLine, Req, Totals};
 use crate::server::{self, Health, Info, Slot};
 use crate::system::{Proc, Sys};
-use crate::tap::{Note, Talk};
+use crate::tap::{End, Kind, Note, Talk};
+use crate::watch::{self, Look, Notice, Watch};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
@@ -14,6 +16,7 @@ use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const GEN: Color = Color::Cyan;
 pub const PROMPT: Color = Color::Magenta;
@@ -21,8 +24,14 @@ pub const DIM: Color = Color::DarkGray;
 pub const OK: Color = Color::Green;
 pub const WARN: Color = Color::Yellow;
 pub const BAD: Color = Color::Red;
-const TABS: [&str; 5] = ["Overview", "Requests", "Log", "Config", "Live"];
+const TABS: [&str; 7] = ["Overview", "Requests", "Log", "Config", "Live", "Context", "History"];
 const LIVE: usize = 4;
+const CONTEXT: usize = 5;
+const PAST: usize = 6;
+/// how long a short message stays
+const FLASH: Duration = Duration::from_secs(4);
+/// a server that is gone for this many seconds is not just starting again
+const GONE: f64 = 8.0;
 /// seconds of history in one column of the charts, times the interval
 const ZOOM: [usize; 5] = [1, 5, 15, 60, 120];
 
@@ -59,6 +68,10 @@ struct View {
     gpu_hist: VecDeque<f32>,
     sys: Sys,
     now: f64,
+    /// the history, only while its tab is open, and where it is kept
+    past: Vec<Group>,
+    place: String,
+    past_note: Option<String>,
 }
 
 /// A scroll bar as it is on the screen: rows `from..from + vis` of `rows` are shown.
@@ -96,6 +109,8 @@ impl Bar {
 enum Click {
     Tab(usize),
     Key(KeyCode),
+    /// a row of a list in which one is chosen
+    Row(usize),
 }
 
 /// rows for one step of the wheel, and columns to the side
@@ -106,7 +121,17 @@ pub struct App {
     view: View,
     selected: Option<String>,
     tab: usize,
-    scroll: [usize; 5],
+    /// on the last two tabs this is the chosen row
+    scroll: [usize; 7],
+    /// the request that is chosen on the Context tab, None for the newest one
+    chosen: Option<u64>,
+    /// a short message, and whether it is good news
+    flash: Option<(String, bool, Instant)>,
+    watch: Watch,
+    /// requests that go round in circles: (server, request), and how
+    loops: HashMap<(String, u64), String>,
+    /// the terminal has the focus. None if it does not tell
+    pub focus: Option<bool>,
     /// lines of the list on the screen, from the last drawing
     page: usize,
     /// first key of a pair such as `gg`
@@ -148,12 +173,18 @@ impl App {
         std::mem::take(&mut self.feed.spots)
     }
 
-    pub fn new(tab: usize, interval: f64) -> Self {
+    /// Notices are sent for answers that took `notify` seconds. None: no notices at all.
+    pub fn new(tab: usize, interval: f64, notify: Option<f64>) -> Self {
         App {
             view: View::default(),
             selected: None,
             tab,
-            scroll: [0; 5],
+            scroll: [0; 7],
+            chosen: None,
+            flash: None,
+            watch: Watch::new(notify.is_some(), notify.unwrap_or(60.0), crate::now()),
+            loops: HashMap::new(),
+            focus: None,
             page: 15,
             first: None,
             side: 0,
@@ -177,6 +208,70 @@ impl App {
         }
     }
 
+    /// Looks at all servers, also while the screen is held still. Returns what is worth a notice.
+    pub fn watch(&mut self, shared: &Mutex<Shared>) -> Vec<Notice> {
+        let sh = shared.lock().unwrap();
+        let servers = sh.servers.clone();
+        let vram = sh.gpus.iter().filter(|g| g.mem_total > 0).map(|g| g.mem_total.saturating_sub(g.mem_used)).min();
+        let sys = sh.sys.clone();
+        drop(sh);
+        let mut looks = vec![];
+        let mut loops = HashMap::new();
+        for s in &servers {
+            let l = s.live.lock().unwrap();
+            let mut k = Look { key: s.info.key.clone(), model: model_name(&s.info, &l.props), ..Default::default() };
+            let gone = l.since.is_some_and(|t| t.elapsed().as_secs_f64() > GONE);
+            match &l.health {
+                // somebody stopped it, or a service that does so when it is idle
+                Health::Stopped if l.log.lines.iter().rev().take(20).any(|x| x.text.contains("cleaning up before exit")) => {}
+                Health::Stopped => k.down = gone.then(|| "its process ended without a word".into()),
+                Health::Unreachable(_) => k.down = gone.then(|| "it does not answer".into()),
+                Health::Connecting => {}
+                _ => k.up = true,
+            }
+            let logged = l.log.done.iter().rev().take(20).filter(|r| !r.cancelled);
+            let mut done: Vec<_> = logged
+                .filter_map(|r| {
+                    let what = format!(", {} tokens at {} t/s", count(r.gen_tok), r.gen_tps().map_or("–".into(), speed));
+                    Some(watch::Done { id: format!("{} {}", k.key, r.task), end: r.end?, took: r.end? - r.start, what })
+                })
+                .collect();
+            drop(l);
+            let t = s.tap.lock().unwrap();
+            if t.note == Note::On || !t.talks.is_empty() {
+                // this tells an answer from a step on the way to it
+                let last = |t: &Talk| t.state == End::Done && t.out.last().is_some_and(|o| o.0 == Kind::Answer);
+                let of = |t: &Arc<Talk>| {
+                    let what = t.usage.as_ref().map_or(String::new(), |u| format!(", {} tokens", count(u.wrote)));
+                    Some(watch::Done { id: format!("{} {:.3}", t.id, t.start), end: t.end?, took: t.end? - t.start, what })
+                };
+                done = t.talks.iter().filter(|t| last(t)).filter_map(of).collect();
+            }
+            for (id, how) in watch::loops(&Vec::from_iter(t.talks.iter().cloned())) {
+                let start = t.talks.iter().find(|t| t.id == id).map_or(0.0, |t| t.start);
+                k.loops.push((format!("{id} {start:.3}"), how.clone()));
+                loops.insert((k.key.clone(), id), how);
+            }
+            k.done = done;
+            looks.push(k);
+        }
+        self.loops = loops;
+        // the memory of a machine without a model on it is not our business
+        let mut memory = vec![];
+        if servers.iter().zip(&looks).any(|(s, k)| k.up && s.info.pid.is_some()) {
+            memory.extend(vram.map(|v| ("VRAM", v, 150 << 20)));
+            if sys.mem_total > 0 {
+                memory.push(("RAM", sys.mem_avail, sys.mem_total / 25));
+            }
+        }
+        self.watch.check(&looks, &memory, self.focus == Some(true))
+    }
+
+    fn say(&mut self, r: Result<String, String>) {
+        let good = r.is_ok();
+        self.flash = Some((r.unwrap_or_else(|e| e), good, Instant::now()));
+    }
+
     pub fn update(&mut self, shared: &Mutex<Shared>) {
         let size = ratatui::crossterm::terminal::window_size().ok();
         self.cell =
@@ -193,6 +288,8 @@ impl App {
         }
         let servers = sh.servers.clone();
         let (gpus, gpu_error, gpu_hist, sys) = (sh.gpus.clone(), sh.gpu_error.clone(), sh.gpu_hist.clone(), sh.sys.clone());
+        let past = if self.tab == PAST { sh.history.groups() } else { std::mem::take(&mut self.view.past) };
+        let (place, past_note) = (sh.history.place(), sh.history.note.clone());
         drop(sh);
         let views = servers
             .iter()
@@ -223,7 +320,7 @@ impl App {
                 }
             })
             .collect();
-        self.view = View { servers: views, gpus, gpu_error, gpu_hist, sys, now: crate::now() };
+        self.view = View { servers: views, gpus, gpu_error, gpu_hist, sys, now: crate::now(), past, place, past_note };
         if self.index().is_none() {
             self.selected = self.view.servers.first().map(|s| s.info.key.clone());
         }
@@ -235,7 +332,8 @@ impl App {
 
     /// Only the text of the selected server, and only while it is on the screen: this runs often.
     pub fn update_live(&mut self, shared: &Mutex<Shared>) {
-        let Some(i) = self.index().filter(|_| self.is_live()) else { return };
+        let shown = [LIVE, CONTEXT].contains(&self.tab) && !self.paused;
+        let Some(i) = self.index().filter(|_| shown) else { return };
         let servers = shared.lock().unwrap().servers.clone();
         if let Some(s) = servers.iter().find(|s| Some(&s.info.key) == self.selected.as_ref()) {
             let t = s.tap.lock().unwrap();
@@ -244,7 +342,14 @@ impl App {
             v.talks = t.talks.iter().cloned().collect();
             drop(t);
             self.view.now = crate::now();
-            self.feed.advance(&v.talks, read_part(v), std::time::Instant::now());
+            let key = &v.info.key;
+            self.feed.loops = self.loops.iter().filter(|l| l.0.0 == *key).map(|l| (l.0.1, l.1.clone())).collect();
+            if self.tab == LIVE {
+                self.feed.advance(&v.talks, read_part(v), Instant::now());
+            } else if let Some(n) = self.chosen.and_then(|id| v.talks.iter().rev().position(|t| t.id == id)) {
+                // new requests come before it
+                self.scroll[CONTEXT] = n;
+            }
         }
     }
 
@@ -300,19 +405,56 @@ impl App {
             (Some('g'), KeyCode::Char('t')) => self.tab = (self.tab + 1) % tabs,
             (Some('g'), KeyCode::Char('T')) => self.tab = (self.tab + tabs - 1) % tabs,
             (_, KeyCode::Char(c @ ('g' | '[' | ']'))) => self.first = Some(c),
+            (_, KeyCode::Char('c')) if self.tab == LIVE => self.copy(Take::Code),
+            (_, KeyCode::Char('y')) if self.tab == LIVE => self.copy(Take::Part),
+            (_, KeyCode::Char('S')) if self.tab == LIVE || self.tab == CONTEXT => self.save(),
             _ if self.tab == LIVE && self.feed.key(k.code) => {}
             (_, code) => return self.command(code, shared),
         }
         false
     }
 
+    fn talks(&self) -> &[Arc<Talk>] {
+        self.index().map_or(&[], |i| &self.view.servers[i].talks)
+    }
+
+    fn copy(&mut self, what: Take) {
+        let r = match self.feed.take(what, self.talks()) {
+            Some((text, name)) => crate::save::copy(&text)
+                .map(|sure| if sure { format!("Copied {name}") } else { format!("Gave {name} to the terminal to copy, not every terminal can") })
+                .map_err(|e| format!("not copied: {e}")),
+            None => Err(if what == Take::Code { "There is no code here to copy" } else { "There is nothing here to copy" }.into()),
+        };
+        self.say(r);
+    }
+
+    /// The conversation on the screen as a file.
+    fn save(&mut self) {
+        let t = if self.tab == LIVE { self.feed.talk(self.talks()) } else { self.talks().iter().rev().nth(self.scroll[CONTEXT]) };
+        let r = match (t, self.index()) {
+            (Some(t), Some(i)) => {
+                let s = &self.view.servers[i];
+                let model = model_name(&s.info, &s.props);
+                crate::save::write(&crate::save::markdown(t, &model), &model, t.start)
+                    .map(|p| format!("Saved to {}", crate::save::short(&p)))
+                    .map_err(|e| format!("not saved: {e}"))
+            }
+            _ => Err("There is no conversation to save yet".into()),
+        };
+        self.say(r);
+    }
+
     /// Returns true to quit.
     pub fn mouse(&mut self, m: MouseEvent, shared: &Mutex<Shared>) -> bool {
         // some terminals keep the wheel with Shift or Ctrl for themselves, so the lower border does it too
+        // one after the other where a row is chosen
+        let step = if self.tab >= CONTEXT { 1 } else { WHEEL };
         let sideways = !m.modifiers.is_empty() || !self.sign.is_empty() && m.row == self.sign.y;
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => return self.click(m.column, m.row, shared),
             MouseEventKind::Drag(MouseButton::Left) if self.dragging => self.drag(m.row),
+            // a list in which one is chosen is not pulled
+            MouseEventKind::Drag(MouseButton::Left) if self.tab >= CONTEXT => {}
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some((x, y)) = self.pulled.replace((m.column, m.row)) {
                     let by = |from: u16, to: u16| from as isize - to as isize;
@@ -324,11 +466,12 @@ impl App {
                     }
                 }
             }
+            MouseEventKind::Down(MouseButton::Right) if self.tab == LIVE && !self.help => self.copy(Take::At(m.column, m.row)),
             MouseEventKind::Up(_) => (self.dragging, self.pulled) = (false, None),
             // the help lies on top of what would move
             _ if self.help => {}
-            MouseEventKind::ScrollUp => self.go(if sideways { Move::Side(-SIDE) } else { Move::Line(-WHEEL) }),
-            MouseEventKind::ScrollDown => self.go(if sideways { Move::Side(SIDE) } else { Move::Line(WHEEL) }),
+            MouseEventKind::ScrollUp => self.go(if sideways { Move::Side(-SIDE) } else { Move::Line(-step) }),
+            MouseEventKind::ScrollDown => self.go(if sideways { Move::Side(SIDE) } else { Move::Line(step) }),
             MouseEventKind::ScrollLeft => self.go(Move::Side(-SIDE)),
             MouseEventKind::ScrollRight => self.go(Move::Side(SIDE)),
             _ => {}
@@ -355,6 +498,7 @@ impl App {
         } else if let Some(c) = self.clicks.iter().find(|c| c.0.contains(at)).map(|c| c.1) {
             match c {
                 Click::Tab(t) => self.tab = t,
+                Click::Row(n) => self.choose(n),
                 Click::Key(k) => return self.key(k.into(), shared),
             }
         } else {
@@ -371,6 +515,14 @@ impl App {
         match self.tab {
             LIVE if end => self.go(Move::Bottom),
             LIVE => self.feed.show_row(row),
+            // the row in the middle, as the chosen one is kept there
+            t if t >= CONTEXT => self.choose(if row == 0 {
+                0
+            } else if end {
+                b.rows
+            } else {
+                row + b.vis / 2
+            }),
             t => self.scroll[t] = row,
         }
     }
@@ -387,6 +539,7 @@ impl App {
             return;
         }
         let page = self.page as isize;
+        let tab = self.tab;
         let s = &mut self.scroll[self.tab];
         *s = match m {
             Move::Line(n) => s.saturating_add_signed(n),
@@ -396,6 +549,19 @@ impl App {
             Move::Bottom => usize::MAX / 2,
             Move::Part(_) | Move::Request(_) | Move::Match(_) | Move::Side(_) => return,
         };
+        if tab >= CONTEXT {
+            self.choose(self.scroll[tab]);
+        }
+    }
+
+    /// Row `n` of the list on this tab.
+    fn choose(&mut self, n: usize) {
+        let rows = if self.tab == PAST { self.view.past.len() } else { self.talks().len() };
+        let n = n.min(rows.saturating_sub(1));
+        self.scroll[self.tab] = n;
+        if self.tab == CONTEXT {
+            self.chosen = self.talks().iter().rev().nth(n).filter(|_| n > 0).map(|t| t.id);
+        }
     }
 
     fn command(&mut self, code: KeyCode, shared: &Mutex<Shared>) -> bool {
@@ -407,11 +573,15 @@ impl App {
                 self.problems_only = false;
             }
             KeyCode::Char('?') => self.help = true,
-            KeyCode::Char(c @ '1'..='5') => self.tab = c as usize - '1' as usize,
+            KeyCode::Char(c @ '1'..='7') => self.tab = c as usize - '1' as usize,
             KeyCode::Tab => self.tab = (self.tab + 1) % TABS.len(),
             KeyCode::BackTab => self.tab = (self.tab + TABS.len() - 1) % TABS.len(),
             KeyCode::Char(' ' | 'p') => self.paused = !self.paused,
             KeyCode::Char('m') => self.mouse = !self.mouse,
+            KeyCode::Char('a') => {
+                self.watch.on = !self.watch.on;
+                self.say(Ok(format!("Notifications are {}", if self.watch.on { "on" } else { "off" })));
+            }
             KeyCode::Char('z') => self.zoom = (self.zoom + 1) % ZOOM.len(),
             KeyCode::Char('e') => {
                 self.problems_only = !self.problems_only;
@@ -436,7 +606,9 @@ impl App {
                     let right = matches!(code, KeyCode::Right | KeyCode::Char('l'));
                     let j = if right { (i + 1) % n } else { (i + n - 1) % n };
                     self.selected = Some(self.view.servers[j].info.key.clone());
-                    self.scroll = [0; 5];
+                    let past = self.scroll[PAST];
+                    self.scroll = [0; 7];
+                    (self.scroll[PAST], self.chosen) = (past, None);
                     self.feed = Feed::default();
                 }
             }
@@ -485,7 +657,7 @@ fn motion(first: Option<char>, code: KeyCode, ctrl: bool) -> Option<Move> {
 }
 
 /// A scroll bar on the right border of a panel.
-fn draw_bar(f: &mut Frame, panel: Rect, skip: u16, from: usize, vis: usize, rows: usize) -> Option<Bar> {
+pub fn draw_bar(f: &mut Frame, panel: Rect, skip: u16, from: usize, vis: usize, rows: usize) -> Option<Bar> {
     let area = Rect::new(panel.right().saturating_sub(1), panel.y + 1 + skip, 1, panel.height.saturating_sub(2 + skip)).intersection(f.area());
     if rows <= vis || area.is_empty() {
         return None;
@@ -519,12 +691,22 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.bar = None;
     app.sign = Rect::ZERO;
     let idx = app.index();
-    let alerts = idx.map_or(vec![], |i| alerts(&app.view, &app.view.servers[i]));
+    let mut alerts = idx.map_or(vec![], |i| alerts(&app.view, &app.view.servers[i]));
+    let circles = app.loops.iter().filter(|l| Some(&l.0.0) == app.selected.as_ref()).max_by_key(|l| l.0.1);
+    alerts.extend(circles.map(|l| (WARN, format!("the model seems to repeat itself: {}", l.1))));
+    alerts.extend(app.view.past_note.iter().map(|n| (WARN, format!("history: {n}"))));
     let n_alerts = (alerts.len() as u16).min(3);
     let [head, body, alert, foot] =
         Layout::vertical([Constraint::Length(3), Constraint::Min(1), Constraint::Length(n_alerts), Constraint::Length(1)]).areas(area);
     draw_head(f, head, app, idx);
     match idx {
+        _ if app.tab == PAST => {
+            app.scroll[PAST] = app.scroll[PAST].min(app.view.past.len().saturating_sub(1));
+            let v = &app.view;
+            let (bar, rows, from) = crate::past::draw(f, body, &v.past, app.scroll[PAST], &v.place, v.now);
+            (app.bar, app.page) = (bar, rows.height as usize);
+            rows_to_click(&mut app.clicks, rows, from);
+        }
         None => {
             let [a, b] = Layout::vertical([Constraint::Min(5), Constraint::Length(8)]).areas(body);
             let t = "\n\nNo llama-server runs on this machine.\nIt shows up here as soon as one starts.\n\nFor a server elsewhere: llamatop http://host:port";
@@ -536,6 +718,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             1 => draw_requests(f, body, app, i),
             2 => draw_log(f, body, app, i),
             3 => draw_config(f, body, app, i),
+            CONTEXT if app.view.servers[i].talks.iter().any(|t| t.prompt.is_some()) => {
+                let s = &app.view.servers[i];
+                app.scroll[CONTEXT] = app.scroll[CONTEXT].min(s.talks.len() - 1);
+                let n_ctx = s.slots.first().map(|s| s.n_ctx).filter(|&n| n > 0).or(s.props["default_generation_settings"]["n_ctx"].as_u64()).unwrap_or(0);
+                let (bar, rows, from) = crate::context::draw(f, body, &s.talks, app.scroll[CONTEXT], n_ctx);
+                (app.bar, app.page) = (bar, rows.height as usize);
+                rows_to_click(&mut app.clicks, rows, from);
+            }
+            CONTEXT => crate::live::explain_to(f, body, "Context", &app.view.servers[i].note),
             _ => {
                 let s = &app.view.servers[i];
                 (app.feed.sharp, app.feed.cell) = (app.sharp, app.cell);
@@ -555,6 +746,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
+fn rows_to_click(clicks: &mut Vec<(Rect, Click)>, rows: Rect, from: usize) {
+    clicks.extend((0..rows.height).map(|y| (Rect::new(rows.x, rows.y + y, rows.width.saturating_sub(1), 1), Click::Row(from + y as usize))));
+}
+
 fn state(s: &ServerView) -> (&'static str, Color) {
     match s.health {
         Health::Connecting => ("connecting", DIM),
@@ -569,9 +764,9 @@ fn state(s: &ServerView) -> (&'static str, Color) {
     }
 }
 
-fn model_name(s: &ServerView) -> String {
-    let from_args = server::arg(&s.info.args, &["-a", "--alias"]).or(server::arg(&s.info.args, &["-m", "--model", "-hf", "--hf-repo"]));
-    let n = s.props["model_alias"].as_str().filter(|a| !a.is_empty()).or(from_args).unwrap_or("llama-server");
+pub fn model_name(info: &Info, props: &Value) -> String {
+    let from_args = server::arg(&info.args, &["-a", "--alias"]).or(server::arg(&info.args, &["-m", "--model", "-hf", "--hf-repo"]));
+    let n = props["model_alias"].as_str().filter(|a| !a.is_empty()).or(from_args).unwrap_or("llama-server");
     short_model(&crate::logs::sanitize(n))
 }
 
@@ -588,7 +783,13 @@ fn draw_head(f: &mut Frame, a: Rect, app: &mut App, idx: Option<usize>) {
     let mut l1 = vec![" llamatop ".bold().fg(Color::Black).bg(GEN), " ".into()];
     let mut x = a.x + 11;
     for (i, t) in TABS.iter().enumerate() {
-        let t = format!(" {} {t} ", i + 1);
+        // all of them, or on a narrow screen the name of the open one only
+        let t = match a.width {
+            96.. => format!(" {} {t} ", i + 1),
+            78.. => format!(" {}{t} ", i + 1),
+            _ if i == app.tab => format!(" {t} "),
+            _ => format!(" {} ", i + 1),
+        };
         app.clicks.push((Rect::new(x, a.y, t.len() as u16, 1), Click::Tab(i)));
         x += t.len() as u16;
         l1.push(if i == app.tab { t.bold().reversed() } else { t.fg(DIM) });
@@ -605,7 +806,7 @@ fn draw_head(f: &mut Frame, a: Rect, app: &mut App, idx: Option<usize>) {
             l.push(format!(" {}", dur(s.in_state)).fg(c));
         }
         l.push("  ".into());
-        l.push(model_name(s).bold());
+        l.push(model_name(&s.info, &s.props).bold());
         if app.view.servers.len() > 1 {
             let t = format!("◀ server {} of {} ▶", i + 1, app.view.servers.len());
             let (x, w) = (a.x + l.iter().map(Span::width).sum::<usize>() as u16 + 3, Span::raw(&t).width() as u16);
@@ -641,7 +842,12 @@ fn read_part(s: &ServerView) -> Option<f64> {
 }
 
 fn draw_foot(f: &mut Frame, a: Rect, app: &mut App) {
-    let l = if app.typing {
+    if app.flash.as_ref().is_some_and(|f| f.2.elapsed() > FLASH) {
+        app.flash = None;
+    }
+    let l = if let Some((t, good, _)) = &app.flash {
+        Line::from(format!(" {t}")).fg(if *good { OK } else { WARN }).bold()
+    } else if app.typing {
         Line::from(vec![
             " search: ".fg(WARN),
             (if app.tab == LIVE { &app.feed.search } else { &app.search }).clone().into(),
@@ -654,27 +860,39 @@ fn draw_foot(f: &mut Frame, a: Rect, app: &mut App) {
         for (k, t) in [
             ("q", "quit"),
             ("?", "help"),
-            ("1-5", "tab"),
+            ("1-7", "tab"),
             ("hl", "server"),
-            ("jk", "scroll"),
+            ("jk", if app.tab >= CONTEXT { "choose" } else { "scroll" }),
             ("space", "pause"),
             ("z", "zoom"),
             ("/", if app.tab == LIVE { "search" } else { "search log" }),
             ("e", "problems"),
-            ("f", "raw text"),
-            ("i", "pictures"),
+            ("c", "copy code"),
+            ("y", "copy text"),
+            ("S", "save"),
+            ("f", "raw"),
             ("o", "outline"),
             ("w", if app.feed.wrap { "unwrap" } else { "wrap" }),
+            ("i", "pictures"),
             ("m", if app.mouse { "select text" } else { "use mouse" }),
         ] {
             // only where it does something
             let live = app.tab == LIVE;
-            if ["f", "i", "o", "w"].contains(&k) && !live || ["z", "e"].contains(&k) && live {
+            let nothing = match k {
+                "f" | "i" | "o" | "w" | "c" | "y" => !live,
+                "S" => !live && app.tab != CONTEXT,
+                "z" | "e" => live || app.tab >= CONTEXT,
+                "/" => app.tab >= CONTEXT,
+                "jk" => live,
+                "hl" => app.view.servers.len() < 2,
+                _ => false,
+            };
+            if nothing {
                 continue;
             }
             let key = match k {
                 "space" => Some(KeyCode::Char(' ')),
-                "jk" | "1-5" => None,
+                "jk" | "1-7" => None,
                 "hl" => Some(KeyCode::Right),
                 k => k.chars().next().map(KeyCode::Char),
             };
@@ -693,7 +911,7 @@ fn draw_foot(f: &mut Frame, a: Rect, app: &mut App) {
 
 fn draw_help(f: &mut Frame, area: Rect) {
     let rows = [
-        ("1-5, Tab, gt gT", "switch the tab"),
+        ("1-7, Tab, gt gT", "switch the tab"),
         ("h l, ← →", "switch the server"),
         ("j k, ↑ ↓, ^e ^y", "scroll by a line"),
         ("^d ^u", "scroll by half a page"),
@@ -703,6 +921,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("[[ ]]", "live: request before, after"),
         ("H L, 0 $", "live, log: sideways, to the start, to the end"),
         ("/ n N", "live: search, next and previous match"),
+        ("c", "live: copy the code on the screen"),
+        ("y", "live: copy the message, thinking or answer"),
+        ("S", "live, context: save the conversation as Markdown"),
+        ("a", "notifications on or off"),
         ("z", "seconds per column in the charts"),
         ("space", "hold the screen still"),
         ("f", "live: formatted or raw text"),
@@ -717,7 +939,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
     ];
     let mut t: Vec<Line> = rows.iter().map(|(k, d)| Line::from(vec![format!(" {k:<18}").bold(), (*d).into()])).collect();
     t.push("".into());
-    t.push(" Mouse: wheel, tabs, servers, scroll bars, outline, footer.".fg(DIM).into());
+    t.push(" Mouse: wheel, tabs, servers, scroll bars, outline, footer, rows.".fg(DIM).into());
+    t.push(" The right button copies the code or text under it.".fg(DIM).into());
     t.push(" Sideways: pull at the text, or use the wheel on the lower border.".fg(DIM).into());
     t.push(" It only watches. Slots are read while the server".fg(DIM).into());
     t.push(" works: on an idle one that would hold off sleep.".fg(DIM).into());
@@ -813,7 +1036,7 @@ fn bars(buf: &mut Buffer, a: Rect, cols: &[f32], max: f32, c: Color) {
     }
 }
 
-fn gauge(ratio: f64, width: usize, c: Color) -> Vec<Span<'static>> {
+pub fn gauge(ratio: f64, width: usize, c: Color) -> Vec<Span<'static>> {
     let n = (ratio.clamp(0.0, 1.0) * width as f64).round() as usize;
     vec!["━".repeat(n).fg(c), "─".repeat(width - n).fg(DIM)]
 }
@@ -1134,7 +1357,7 @@ fn draw_requests(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
     app.bar = draw_bar(f, body, 1, from, vis, n);
 }
 
-fn position(from: usize, vis: usize, n: usize) -> Span<'static> {
+pub fn position(from: usize, vis: usize, n: usize) -> Span<'static> {
     if n == 0 { "".into() } else { format!("  {}–{} of {n}", from + 1, (from + vis).min(n)).fg(DIM) }
 }
 
@@ -1275,7 +1498,7 @@ fn secret_flag(k: &str) -> bool {
     server::is_secret(k) || k == "-hft"
 }
 
-fn flags(args: &[String]) -> Vec<(String, String)> {
+pub fn flags(args: &[String]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
     for a in args {
         // a key may start with a dash, it is still the value of the flag before it
@@ -1356,7 +1579,7 @@ fn alerts(v: &View, s: &ServerView) -> Vec<(Color, String)> {
 
 // ---------------------------------------------------------------- numbers
 
-fn speed(v: f64) -> String {
+pub fn speed(v: f64) -> String {
     if v >= 100.0 { format!("{v:.0}") } else { format!("{v:.1}") }
 }
 
@@ -1395,14 +1618,20 @@ pub fn dur(s: f64) -> String {
     }
 }
 
-/// Local time of day.
-pub fn clock(t: f64) -> String {
+fn local(t: f64) -> Option<libc::tm> {
     let t = t as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
-        return String::new();
-    }
-    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    (!unsafe { libc::localtime_r(&t, &mut tm) }.is_null()).then_some(tm)
+}
+
+/// Local time of day.
+pub fn clock(t: f64) -> String {
+    local(t).map_or(String::new(), |t| format!("{:02}:{:02}:{:02}", t.tm_hour, t.tm_min, t.tm_sec))
+}
+
+/// Local date.
+pub fn day(t: f64) -> String {
+    local(t).map_or(String::new(), |t| format!("{}-{:02}-{:02}", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday))
 }
 
 #[cfg(test)]
@@ -1450,7 +1679,7 @@ mod tests {
             note: Note::On,
             talks: vec![],
         };
-        let mut a = App::new(0, 1.0);
+        let mut a = App::new(0, 1.0, None);
         a.view = View {
             servers: vec![s],
             gpus: vec![Gpu { name: "RTX".into(), util: 50, mem_used: 1 << 32, mem_total: 1 << 33, ..Default::default() }],
@@ -1461,14 +1690,114 @@ mod tests {
         a
     }
 
+    /// With requests to look at, and a history.
+    fn full_app() -> App {
+        use crate::cache::{Change, Why};
+        use crate::tap::{Usage, tests::talk};
+        let mut a = app();
+        let ask = |id, sys: &str| {
+            let p = vec![("tools", "{}".repeat(500)), ("system", sys.into()), ("user", format!("see\n{}k", crate::pics::MARK))];
+            let mut t = (*talk(id, vec![(Kind::Thinking, "hm".into()), (Kind::Answer, format!("answer {id}"))], p, End::Done)).clone();
+            t.usage = Some(Usage { cached: 1000, read: 3000, read_ms: 1500.0, wrote: 20, wrote_ms: 400.0 });
+            t
+        };
+        let first = ask(1, "It is 12:01.");
+        let mut second = ask(2, "It is 12:02.");
+        let why = Why::Changed { msg: 1, role: "system".into(), at: 10, was: "It is 12:01.".into(), now: "It is 12:02.".into() };
+        second.change = Some(Change { since: 1.0, why, same: 1010, all: 9000 });
+        a.view.servers[0].talks = vec![Arc::new(first), Arc::new(second)];
+        let mut h = crate::history::History::open(None, true);
+        for (i, (flag, ms)) in [("-ngl 80", 4000.0), ("-ngl 99", 2000.0)].into_iter().enumerate() {
+            let setup = crate::history::Setup { model: "M".into(), build: "b1".into(), flags: vec!["-c 4096".into(), flag.into()] };
+            h.add(
+                "k",
+                &setup,
+                &[Req { task: i as i64, end: Some(3000.0 + i as f64), prompt_tok: 500, prompt_ms: 100.0, gen_tok: 100, gen_ms: ms, ..Default::default() }],
+            );
+        }
+        (a.view.past, a.view.place) = (h.groups(), h.place());
+        a
+    }
+
+    #[test]
+    fn the_context_tab() {
+        let mut a = full_app();
+        press(&mut a, "6");
+        let t = to_text(&mut a, 140, 40);
+        for x in [
+            "tool descriptions",
+            "system prompt",
+            "1 picture",
+            "from the cache 1000",
+            "read 3000 in 1.5s",
+            "changed at character 11",
+            "It is 12:01.",
+            "It is 12:02.",
+            "of 1000 tokens",
+        ] {
+            assert!(t.contains(x), "{x} is missing:\n{t}");
+        }
+        press(&mut a, "j");
+        assert_eq!((a.scroll[CONTEXT], a.chosen), (1, Some(1)));
+        assert!(to_text(&mut a, 140, 40).contains("nothing to compare"));
+        press(&mut a, "jjk");
+        assert_eq!((a.scroll[CONTEXT], a.chosen), (0, None));
+        // by the mouse
+        let t = to_text(&mut a, 140, 40);
+        let y = t.lines().position(|l| l.contains("first request")).unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, y as u16);
+        assert_eq!(a.chosen, Some(1));
+        a.view.servers[0].talks.clear();
+        a.view.servers[0].note = Note::NeedsGrant("/x".into());
+        assert!(to_text(&mut a, 140, 40).contains("setcap"));
+    }
+
+    #[test]
+    fn the_history_tab() {
+        let mut a = full_app();
+        press(&mut a, "7");
+        let t = to_text(&mut a, 140, 30);
+        for x in ["50.0 t/s (+100%)", "+ -ngl 99", "- -ngl 80", "with other settings", "not saved to a file"] {
+            assert!(t.contains(x), "{x} is missing:\n{t}");
+        }
+        press(&mut a, "G");
+        assert!(to_text(&mut a, 140, 30).contains("25.0 t/s (-50%)"));
+        // also without any server
+        a.view.servers.clear();
+        assert!(to_text(&mut a, 140, 30).contains("25.0 t/s"));
+    }
+
+    #[test]
+    fn messages_at_the_bottom() {
+        let mut a = full_app();
+        press(&mut a, "5");
+        to_text(&mut a, 140, 30);
+        press(&mut a, "c");
+        assert!(to_text(&mut a, 140, 30).contains("There is no code here"));
+        press(&mut a, "a");
+        assert!(a.watch.on && to_text(&mut a, 140, 30).contains("Notifications are on"));
+        a.flash.as_mut().unwrap().2 -= FLASH * 2;
+        assert!(to_text(&mut a, 140, 30).contains("copy code"));
+        a.loops.insert(("k".into(), 2), "the same words".into());
+        assert!(to_text(&mut a, 140, 30).contains("repeat itself: the same words"));
+    }
+
+    #[test]
+    fn the_head_fits() {
+        for (w, last) in [(120, " 7 History "), (80, " 7History "), (60, " 7 ")] {
+            let t = to_text(&mut full_app(), w, 30);
+            assert!(t.lines().next().unwrap().contains(last.trim_end()), "{t}");
+        }
+    }
+
     #[test]
     fn every_tab_at_every_size() {
         for tab in 0..TABS.len() {
             for w in [1, 5, 20, 60, 99, 100, 119, 120, 200] {
                 for h in [1, 2, 4, 8, 15, 24, 50] {
-                    let mut a = app();
+                    let mut a = full_app();
                     a.tab = tab;
-                    a.scroll = [usize::MAX / 2; 5];
+                    a.scroll = [usize::MAX / 2; 7];
                     to_text(&mut a, w, h);
                     a.help = true;
                     a.view.servers.clear();
@@ -1551,7 +1880,7 @@ mod tests {
         press(&mut a, "gt");
         assert_eq!(a.tab, 1);
         press(&mut a, "gTgT");
-        assert_eq!(a.tab, 4);
+        assert_eq!(a.tab, 6);
         press(&mut a, "3");
         (a.page, a.scroll[2]) = (20, 0);
         for (keys, at) in [

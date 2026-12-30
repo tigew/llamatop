@@ -16,8 +16,8 @@ Linux only. GPU numbers need an NVIDIA card; everything else works without one.
 **Ready-made binary** for x86_64 (glibc 2.28 or newer, such as Debian 10 or Ubuntu 20.04):
 
 ```sh
-curl -L https://github.com/tigew/llamatop/releases/download/v0.3.0/llamatop-v0.3.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
-install -Dm755 -t ~/.local/bin llamatop-v0.3.0-*/llamatop llamatop-v0.3.0-*/llamatop-tap
+curl -L https://github.com/tigew/llamatop/releases/download/v0.4.0/llamatop-v0.4.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
+install -Dm755 -t ~/.local/bin llamatop-v0.4.0-*/llamatop llamatop-v0.4.0-*/llamatop-tap
 ```
 
 **From source**, with Rust 1.89 or newer and a C compiler:
@@ -43,10 +43,12 @@ llamatop --help                   # all options
 | 3 Log | the live server log, `e` for problems only, `/` to search |
 | 4 Config | flags, environment, sampling defaults (API keys and tokens are hidden) |
 | 5 Live | the prompt, the thinking and the answer as text, while they happen |
+| 6 Context | what fills the context: system prompt, tools, messages, tool results; what came from the cache, and why not more |
+| 7 History | the speed of each model with each of its settings, also from earlier days |
 
 | Key | |
 |---|---|
-| `1`-`5`, `Tab`, `gt` `gT` | switch the tab |
+| `1`-`7`, `Tab`, `gt` `gT` | switch the tab |
 | `h` `l`, `←` `→` | switch the server |
 | `j` `k`, `↑` `↓`, `Ctrl-e` `Ctrl-y` | scroll by a line |
 | `Ctrl-d` `Ctrl-u` | scroll by half a page |
@@ -59,6 +61,10 @@ llamatop --help                   # all options
 | `H` `L`, `0` `$` | Live and Log tab: sideways, to the start, to the end of long lines |
 | `z` | seconds per column in the charts |
 | `space` | hold the screen still |
+| `c` | Live tab: copy the code on the screen, or the last one before it |
+| `y` | Live tab: copy the message, thinking or answer that is marked in the outline |
+| `S` | Live and Context tab: save the conversation as a Markdown file in `~/Documents/llamatop` (or `~/llamatop`) |
+| `a` | notifications on or off |
 | `f` | Live tab: formatted or plain text |
 | `i` | Live tab: load pictures from the web, until you quit |
 | `o` | Live tab: show or hide the outline |
@@ -68,8 +74,8 @@ llamatop --help                   # all options
 | `?` | help |
 | `q` | quit |
 
-**Mouse:** the wheel scrolls, and on the lower border it goes sideways. Pull at the text to move it any way. Tabs, servers, scroll bars, the outline
-and the keys in the last line can be clicked. To select text, hold `Shift` in most terminals, press `m`, or start with `--no-mouse`.
+**Mouse:** the wheel scrolls, and on the lower border it goes sideways. Pull at the text to move it any way. Tabs, servers, scroll bars, the outline,
+requests and the keys in the last line can be clicked. On the Live tab the right button copies the code or text under it. To select text, hold `Shift` in most terminals, press `m`, or start with `--no-mouse`.
 
 ![The Requests tab: totals and a table of every request](docs/requests.png)
 
@@ -108,6 +114,41 @@ the packets of that server's own address, and gives up the permission once its s
 - The text is one long scroll. A request that repeats an earlier conversation adds only its new messages. A long block runs by at a
   speed the eye can follow; `↑` looks back at it, up to 200 requests or 8 MB of text.
 
+## The Context tab
+
+![The Context tab: a prompt split by kind, and the place where it changed](docs/context.png)
+
+It splits the prompt of a request into system prompt, tool descriptions, messages, thinking, tool calls and tool results, and lists the
+biggest messages. The sum is the server's own number, the shares are estimated from the length of the texts.
+
+A server can reuse what it has read only up to the first difference to the prompt before. The tab names that place: a time of day in the
+system prompt, a tool that was added, an old message that was removed, or a server that dropped its cache although nothing changed.
+When a lot had to be read again, the Live tab says so too, with a `↻` at the start of the request.
+
+It needs the same helper as the Live tab.
+
+## The History tab
+
+![The History tab: one model with three settings, and what differs between them](docs/history.png)
+
+One row for each model with each set of flags, and below it which flags differ and what that did to the speed.
+
+## Notifications
+
+They come through `notify-send`, or through the terminal if that is missing, unless the terminal with llamatop has the focus:
+
+- an answer that took a minute or longer is finished (`--notify-after SECONDS`). Steps that end in a tool call do not count
+- a server crashed, was killed, or does not answer any more. One that was stopped properly is no news
+- VRAM or RAM is nearly full
+- a model repeats itself: the same words over and over, or the same tool call three times in a row
+
+They name the model and numbers, never the text. `a` or `--no-notify` switches them off.
+
+## Copying
+
+Copied text goes to the desktop (Wayland, or X11 with `xclip` or `xsel`). Over SSH it goes to the terminal, and not every terminal
+takes it: kitty and Ghostty do, Konsole does not.
+
 ## Where the data comes from
 
 - **Servers**: `/proc`. A server of another user can be seen, but its environment and log cannot be read.
@@ -116,6 +157,7 @@ the packets of that server's own address, and gives up the permission once its s
 - **Slots**: `GET /slots`.
 - **Totals since the start**: `GET /metrics`, only if the server runs with `--metrics`.
 - **Live text**: the network traffic of the server, through `llamatop-tap`.
+- **History**: the request list, or without a log the numbers at the end of each answer.
 - **GPU**: NVML, the library behind `nvidia-smi`.
 
 A server given by URL shows its speed and slots, but no request list and no hardware: the hardware panel is always this machine.
@@ -128,6 +170,12 @@ For a server elsewhere without `--metrics` nothing shows that, so idle slots are
 that long to show up. `r` reads them at once.
 
 `/metrics` averages reset at each read. llamatop does not use those, but another reader of them would notice.
+
+## What it writes
+
+- `~/.local/share/llamatop/history.jsonl`: for each finished request the time, token counts and speeds, with the name of the model and the
+  flags of the server. No text, no addresses, no folders, no keys. `--no-history` keeps it from being written or read.
+- A conversation, when you press `S`. Only you can read the file.
 
 ## Limits
 

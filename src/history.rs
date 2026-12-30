@@ -1,0 +1,333 @@
+//! The speed of every request, kept in a file so that models and settings can be compared later.
+//! Only numbers and settings are written, never text.
+
+use crate::logs::Req;
+use crate::server::{self, Info};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::PathBuf;
+
+/// a longer file loses its older half
+const MOST: u64 = 16 << 20;
+/// flags that say nothing about the speed
+const DULL: &[&str] = &[
+    "-m",
+    "--model",
+    "-hf",
+    "-hfr",
+    "--hf-repo",
+    "-hff",
+    "--hf-file",
+    "-mu",
+    "--model-url",
+    "-a",
+    "--alias",
+    "--host",
+    "--port",
+    "--shard",
+    "--mmproj",
+    "--path",
+    "--slots",
+    "--no-slots",
+    "--metrics",
+    "--props",
+    "--log-file",
+    "--log-colors",
+    "--log-verbosity",
+    "-lv",
+    "-v",
+    "--verbose",
+    "--cache-disk",
+    "--slot-save-path",
+    "--chat-template-file",
+    "--ssl-key-file",
+    "--ssl-cert-file",
+    "--no-webui",
+];
+
+/// A model with its settings.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Setup {
+    pub model: String,
+    pub build: String,
+    pub flags: Vec<String>,
+}
+
+impl Setup {
+    pub fn of(info: &Info, props: &Value, model: String) -> Self {
+        let mut flags: Vec<String> = vec![];
+        let base = |v: &str| v.rsplit('/').next().unwrap_or(v).to_string();
+        // an alias can stand for any file
+        if let Some(f) = server::arg(&info.args, &["-m", "--model"]).map(|f| base(&crate::logs::sanitize(f))).filter(|f| f.trim_end_matches(".gguf") != model) {
+            flags.push(f);
+        }
+        let args = crate::ui::flags(info.args.get(1..).unwrap_or(&[]));
+        let env = info
+            .env
+            .iter()
+            .filter(|e| e.0.starts_with("LLAMA_ARG_") && !server::is_secret(&e.0))
+            .map(|(k, v)| (crate::logs::sanitize(k), crate::logs::sanitize(v)));
+        for (k, v) in args.into_iter().chain(env) {
+            if DULL.contains(&k.as_str()) || v == "(hidden)" || ["LLAMA_ARG_MODEL", "LLAMA_ARG_ALIAS", "LLAMA_ARG_HOST", "LLAMA_ARG_PORT"].contains(&k.as_str())
+            {
+                continue;
+            }
+            // paths are nobody's business
+            let v: Vec<String> = v.split(' ').map(base).collect();
+            flags.push(format!("{k} {}", v.join(" ")).trim().to_string());
+        }
+        Setup { model, build: crate::logs::sanitize(props["build_info"].as_str().unwrap_or("")), flags }
+    }
+
+    fn id(&self) -> String {
+        let mut h = std::hash::DefaultHasher::new();
+        (&self.model, &self.build, &self.flags).hash(&mut h);
+        format!("{:016x}", h.finish())
+    }
+}
+
+/// All requests with one setup.
+#[derive(Clone, Debug, Default)]
+pub struct Group {
+    pub setup: Setup,
+    pub requests: u64,
+    pub first: f64,
+    pub last: f64,
+    read: (u64, f64),
+    wrote: (u64, f64),
+    pub cached: u64,
+    pub all_read: u64,
+    pub drafts: (u64, u64),
+}
+
+impl Group {
+    pub fn read_tps(&self) -> Option<f64> {
+        (self.read.1 > 0.0).then(|| self.read.0 as f64 * 1000.0 / self.read.1)
+    }
+    pub fn write_tps(&self) -> Option<f64> {
+        (self.wrote.1 > 0.0).then(|| self.wrote.0 as f64 * 1000.0 / self.wrote.1)
+    }
+
+    fn add(&mut self, at: f64, r: &Req) {
+        self.first = if self.requests == 0 { at } else { self.first.min(at) };
+        self.last = self.last.max(at);
+        self.requests += 1;
+        // a handful of tokens says nothing about the speed
+        if r.prompt_tok >= 100 {
+            self.read = (self.read.0 + r.prompt_tok, self.read.1 + r.prompt_ms);
+        }
+        if r.gen_tok >= 20 {
+            self.wrote = (self.wrote.0 + r.gen_tok, self.wrote.1 + r.gen_ms);
+        }
+        self.cached += r.cached.unwrap_or(0);
+        self.all_read += r.prompt_tok;
+        self.drafts = (self.drafts.0 + r.accepted, self.drafts.1 + r.drafted);
+    }
+}
+
+#[derive(Default)]
+pub struct History {
+    path: Option<PathBuf>,
+    groups: HashMap<String, Group>,
+    /// (server, task): the log of a server is read again by each start of llamatop. A server is
+    /// its process id and start tick, which do not come together again.
+    known: HashSet<(String, i64)>,
+    pub note: Option<String>,
+}
+
+pub fn default_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_DATA_HOME").filter(|p| !p.is_empty()).map(PathBuf::from);
+    Some(base.or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?.join("llamatop/history.jsonl"))
+}
+
+impl History {
+    /// Without a path it only lasts as long as the program. Without `write` the file stays as it is.
+    pub fn open(path: Option<PathBuf>, write: bool) -> Self {
+        let mut h = History { path, ..Default::default() };
+        if let Some(p) = h.path.clone()
+            && let Err(e) = h.load(&p)
+        {
+            h.note = Some(format!("{}: {e}", p.display()));
+            // do not write to what could not be read
+            h.path = None;
+        }
+        h.path = h.path.filter(|_| write);
+        h
+    }
+
+    fn load(&mut self, p: &PathBuf) -> io::Result<()> {
+        let f = match fs::File::open(p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if f.metadata()?.len() > MOST {
+            shorten(p)?;
+            return self.load(p);
+        }
+        let mut r = BufReader::new(f);
+        let mut line = vec![];
+        while r.read_until(b'\n', &mut line)? > 0 {
+            // a line that was cut off by a crash is left out
+            if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+                self.take(&v);
+            }
+            line.clear();
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, v: &Value) {
+        let text = |v: &Value| crate::logs::sanitize(v.as_str().unwrap_or(""));
+        let id = text(&v["s"]);
+        if v["model"].is_string() {
+            let flags = v["flags"].as_array().into_iter().flatten().map(text).collect();
+            self.groups.entry(id).or_default().setup = Setup { model: text(&v["model"]), build: text(&v["build"]), flags };
+            return;
+        }
+        let (at, server, task) = (v["t"].as_f64().unwrap_or(0.0), text(&v["k"]), v["n"].as_i64().unwrap_or(-1));
+        if at <= 0.0 || !self.known.insert((server, task)) {
+            return;
+        }
+        let n = |k: &str, i: usize| v[k][i].as_u64().unwrap_or(0);
+        let ms = |k: &str| v[k][1].as_f64().unwrap_or(0.0).max(0.0);
+        let r = Req {
+            prompt_tok: n("p", 0),
+            prompt_ms: ms("p"),
+            gen_tok: n("g", 0),
+            gen_ms: ms("g"),
+            cached: v["c"].as_u64(),
+            accepted: n("d", 0),
+            drafted: n("d", 1),
+            ..Default::default()
+        };
+        self.groups.entry(id).or_default().add(at, &r);
+    }
+
+    pub fn add(&mut self, server: &str, setup: &Setup, reqs: &[Req]) {
+        let id = setup.id();
+        let mut out = String::new();
+        if !self.groups.contains_key(&id) {
+            out = json!({"s": id, "model": setup.model, "build": setup.build, "flags": setup.flags}).to_string() + "\n";
+        }
+        let mut some = false;
+        for r in reqs {
+            let at = r.end.unwrap_or(r.start);
+            if r.gen_tok + r.prompt_tok == 0 || !self.known.insert((server.to_string(), r.task)) {
+                continue;
+            }
+            some = true;
+            let g = self.groups.entry(id.clone()).or_default();
+            g.setup = setup.clone();
+            g.add(at, r);
+            let round = |x: f64| (x * 10.0).round() / 10.0;
+            let v = json!({"t": at.round(), "k": server, "n": r.task, "s": id, "p": [r.prompt_tok, round(r.prompt_ms)], "c": r.cached, "g": [r.gen_tok, round(r.gen_ms)], "d": [r.accepted, r.drafted]});
+            out.push_str(&format!("{v}\n"));
+        }
+        if let Some(p) = self.path.clone().filter(|_| some)
+            && let Err(e) = append(&p, &out)
+        {
+            self.note = Some(format!("not saved: {}: {e}", p.display()));
+        }
+    }
+
+    /// The last used one first.
+    pub fn groups(&self) -> Vec<Group> {
+        let mut v: Vec<Group> = self.groups.values().filter(|g| g.requests > 0).cloned().collect();
+        v.sort_by(|a, b| b.last.total_cmp(&a.last));
+        v
+    }
+
+    pub fn place(&self) -> String {
+        self.path.as_ref().map_or("not saved to a file".into(), |p| crate::save::short(p))
+    }
+}
+
+fn append(p: &PathBuf, s: &str) -> io::Result<()> {
+    if let Some(d) = p.parent() {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(d)?;
+    }
+    // in one piece, as another llamatop may write too
+    fs::OpenOptions::new().append(true).create(true).mode(0o600).open(p)?.write_all(s.as_bytes())
+}
+
+/// Keeps the setups and the newer half of the requests.
+fn shorten(p: &PathBuf) -> io::Result<()> {
+    let text = fs::read(p)?;
+    let lines: Vec<&[u8]> = text.split_inclusive(|&b| b == b'\n').collect();
+    let setup = |l: &[u8]| serde_json::from_slice::<Value>(l).is_ok_and(|v| v["model"].is_string());
+    let half = lines.len() / 2;
+    let kept: Vec<u8> = lines.iter().enumerate().filter(|(i, l)| *i >= half || setup(l)).flat_map(|(_, l)| l.iter().copied()).collect();
+    if kept.len() as u64 > MOST {
+        return Err(io::Error::other("it is too large"));
+    }
+    let new = p.with_extension("new");
+    fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?.write_all(&kept)?;
+    fs::rename(new, p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(task: i64, end: f64, tps: f64) -> Req {
+        Req {
+            task,
+            start: end - 1.0,
+            end: Some(end),
+            prompt_tok: 1000,
+            prompt_ms: 500.0,
+            gen_tok: 100,
+            gen_ms: 100_000.0 / tps,
+            cached: Some(3000),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lasts_and_counts_once() {
+        let d = std::env::temp_dir().join(format!("llamatop-history-{}", std::process::id()));
+        let p = d.join("a/history.jsonl");
+        let (a, b) = (Setup { model: "A".into(), ..Default::default() }, Setup { model: "A".into(), flags: vec!["-c 9".into()], ..Default::default() });
+        let mut h = History::open(Some(p.clone()), true);
+        h.add("1@2", &a, &[req(1, 1000.0, 50.0), req(2, 1010.0, 50.0)]);
+        h.add("1@2", &a, &[req(2, 1010.4, 50.0)]);
+        h.add("3@4", &b, &[req(1, 2000.0, 20.0)]);
+        h.add("1@5", &a, &[req(1, 90_000.0, 50.0)]);
+        // something broken in the file does no harm
+        append(&p, "{\"t\":1,\"k\"\nnull\n[]\n{\"t\":5,\"s\":3,\"p\":7}\n").unwrap();
+        for _ in 0..2 {
+            h = History::open(Some(p.clone()), true);
+            h.add("1@2", &a, &[req(2, 1010.0, 50.0)]);
+            let g = h.groups();
+            let g: Vec<_> = g.iter().filter(|g| !g.setup.model.is_empty()).collect();
+            assert_eq!(
+                g.iter().map(|g| (g.requests, g.write_tps().unwrap().round(), g.read_tps())).collect::<Vec<_>>(),
+                [(3, 50.0, Some(2000.0)), (1, 20.0, Some(2000.0))]
+            );
+            assert_eq!((g[1].setup.clone(), h.note.clone()), (b.clone(), None));
+        }
+        let n = h.groups().iter().map(|g| g.requests).sum::<u64>();
+        shorten(&p).unwrap();
+        h = History::open(Some(p), true);
+        assert!(h.groups().iter().map(|g| g.requests).sum::<u64>() < n && h.groups[&b.id()].setup == b);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn settings_without_secrets_and_paths() {
+        let args =
+            "llama-server -m /home/me/w/File-Q4.gguf --alias nice --api-key hunter2 -c 4096 -ngl 99 --host 1.2.3.4 --lora /home/me/l.gguf --temp 1".split(' ');
+        let info = Info {
+            args: args.map(String::from).collect(),
+            env: vec![("LLAMA_ARG_THREADS".into(), "4".into()), ("LLAMA_API_KEY".into(), "hunter3".into())],
+            ..Default::default()
+        };
+        let s = Setup::of(&info, &json!({"build_info": "b1"}), "nice".into());
+        assert_eq!((s.build.as_str(), s.flags.join("|").as_str()), ("b1", "File-Q4.gguf|-c 4096|-ngl 99|--lora l.gguf|--temp 1|LLAMA_ARG_THREADS 4"));
+    }
+}

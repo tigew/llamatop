@@ -4,24 +4,30 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("llamatop reads /proc and /sys, so it only works on Linux");
 
+mod cache;
 mod code;
+mod context;
 mod format;
 mod gpu;
 mod guess;
+mod history;
 mod latex;
 mod listen;
 mod live;
 mod logs;
 mod packet;
+mod past;
 mod pics;
+mod save;
 mod server;
 mod sharp;
 mod system;
 mod tap;
 mod template;
 mod ui;
+mod watch;
 
-use ratatui::crossterm::event::{self, DisableMouseCapture, Event, KeyEventKind};
+use ratatui::crossterm::event::{self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, Event, KeyEventKind};
 use ratatui::crossterm::style::Print;
 use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use ratatui::crossterm::{execute, queue};
@@ -46,8 +52,11 @@ Options:
   -k, --api-key KEY        key for servers that want one (or set LLAMA_API_KEY)
       --only-urls          do not look for local servers
       --snapshot [WxH]     print one picture of the screen as text and exit (default 140x45)
-      --tab N              tab to start on, 1 to 5
+      --tab N              tab to start on, 1 to 7
       --no-live            do not read the text that goes through the servers (the Live tab)
+      --notify-after SECS  tell the desktop when an answer took this long (default 60)
+      --no-notify          no notifications: answers, a server that is gone, full memory, loops (or press a)
+      --no-history         do not keep the speeds of finished requests in a file (the History tab)
       --no-mouse           leave the mouse to the terminal (or press m)
   -h, --help               this text
   -V, --version            version
@@ -64,13 +73,16 @@ struct Opts {
     only_urls: bool,
     no_live: bool,
     no_mouse: bool,
+    no_history: bool,
+    no_notify: bool,
+    notify_after: f64,
     snapshot: Option<(u16, u16)>,
     tab: usize,
     urls: Vec<String>,
 }
 
 fn parse_opts(args: impl Iterator<Item = String>) -> Result<Option<Opts>, String> {
-    let mut o = Opts { interval: 1.0, api_key: std::env::var("LLAMA_API_KEY").ok(), ..Default::default() };
+    let mut o = Opts { interval: 1.0, notify_after: 60.0, api_key: std::env::var("LLAMA_API_KEY").ok(), ..Default::default() };
     let mut it = args.peekable();
     while let Some(a) = it.next() {
         let mut val = |name: &str| it.next().ok_or(format!("{name} needs a value"));
@@ -93,10 +105,16 @@ fn parse_opts(args: impl Iterator<Item = String>) -> Result<Option<Opts>, String
             "-k" | "--api-key" => o.api_key = Some(val("--api-key")?),
             "--only-urls" => o.only_urls = true,
             "--no-mouse" => o.no_mouse = true,
+            "--no-history" => o.no_history = true,
+            "--no-notify" => o.no_notify = true,
+            "--notify-after" => match val("--notify-after")?.parse() {
+                Ok(n @ 0.0..=1e6) => o.notify_after = n,
+                _ => return Err("--notify-after needs a number of seconds".into()),
+            },
             "--no-live" => o.no_live = true,
             "--tab" => match val("--tab")?.parse() {
-                Ok(n @ 1..=5) => o.tab = n - 1,
-                _ => return Err("--tab must be 1 to 5".into()),
+                Ok(n @ 1..=7) => o.tab = n - 1,
+                _ => return Err("--tab must be 1 to 7".into()),
             },
             "--snapshot" => {
                 let size = it.peek().and_then(|s| s.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
@@ -123,6 +141,7 @@ pub struct Shared {
     pub sys: system::Sys,
     /// set when a server appears, so the screen can switch to it
     pub newest: Option<String>,
+    pub history: history::History,
 }
 
 fn sampler(shared: Arc<Mutex<Shared>>, api_key: Option<String>, local: bool, live: bool, interval: Duration) {
@@ -180,6 +199,12 @@ fn sampler(shared: Arc<Mutex<Shared>>, api_key: Option<String>, local: bool, liv
             }
             sh.sys = sy;
         }
+        // stopped ones too, as the last lines of their log come late
+        for s in &servers {
+            if let Some((setup, reqs)) = s.finished() {
+                shared.lock().unwrap().history.add(&s.info.key, &setup, &reqs);
+            }
+        }
         thread::sleep(interval.saturating_sub(t.elapsed()));
     }
 }
@@ -195,6 +220,8 @@ fn main() -> io::Result<()> {
     };
     let interval = Duration::from_secs_f64(o.interval);
     let shared = Arc::new(Mutex::new(Shared::default()));
+    // a snapshot changes nothing
+    shared.lock().unwrap().history = history::History::open(if o.no_history { None } else { history::default_path() }, o.snapshot.is_none());
     for u in &o.urls {
         shared.lock().unwrap().servers.push(Server::start(server::remote(u, o.api_key.as_deref()), interval, !o.no_live));
     }
@@ -202,7 +229,7 @@ fn main() -> io::Result<()> {
         let (s, k, local, live) = (shared.clone(), o.api_key.clone(), !o.only_urls, !o.no_live);
         thread::spawn(move || sampler(s, k, local, live, interval));
     }
-    let mut app = ui::App::new(o.tab, o.interval);
+    let mut app = ui::App::new(o.tab, o.interval, (!o.no_notify).then_some(o.notify_after));
     app.mouse = !o.no_mouse;
     let r = match o.snapshot {
         Some((w, h)) => {
@@ -230,10 +257,11 @@ fn run(shared: &Mutex<Shared>, app: &mut ui::App) -> io::Result<()> {
     // the terminal gets its mouse back after a crash too
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
-        let _ = execute!(io::stdout(), DisableMouseCapture);
+        let _ = execute!(io::stdout(), DisableMouseCapture, DisableFocusChange);
         hook(p);
     }));
     let mut mouse = false;
+    execute!(io::stdout(), EnableFocusChange)?;
     app.set_sharp(sharp::supported());
     let mut sharp = sharp::Sharp::default();
     let mut size = term.size()?;
@@ -241,6 +269,9 @@ fn run(shared: &Mutex<Shared>, app: &mut ui::App) -> io::Result<()> {
         let mut next = Instant::now();
         loop {
             if Instant::now() >= next {
+                for n in app.watch(shared) {
+                    watch::send(&n)?;
+                }
                 app.update(shared);
                 next = Instant::now() + Duration::from_millis(500);
             }
@@ -261,9 +292,14 @@ fn run(shared: &Mutex<Shared>, app: &mut ui::App) -> io::Result<()> {
             }
             // all that is there, as a wheel sends many at once
             while event::poll(wait)? {
-                let quit = match event::read()? {
+                let e = event::read()?;
+                let quit = match e {
                     Event::Key(k) => k.kind != KeyEventKind::Release && app.key(k, shared),
                     Event::Mouse(m) => app.mouse(m, shared),
+                    Event::FocusGained | Event::FocusLost => {
+                        app.focus = Some(e == Event::FocusGained);
+                        false
+                    }
                     _ => false,
                 };
                 if quit {
@@ -274,7 +310,7 @@ fn run(shared: &Mutex<Shared>, app: &mut ui::App) -> io::Result<()> {
         }
     })();
     let _ = sharp.clear(&mut io::stdout());
-    let _ = execute!(io::stdout(), DisableMouseCapture);
+    let _ = execute!(io::stdout(), DisableMouseCapture, DisableFocusChange);
     ratatui::restore();
     r
 }
@@ -290,6 +326,8 @@ mod tests {
         assert_eq!((o.snapshot, o.interval, o.urls.len()), (Some((100, 30)), 2.0, 1));
         let o = p(&["--snapshot", "http://a:1"]).unwrap().unwrap();
         assert_eq!((o.snapshot, o.urls.len()), (Some((140, 45)), 1));
-        assert!(p(&["-i", "0"]).is_err() && p(&["--tab", "9"]).is_err() && p(&["--nope"]).is_err() && p(&["-k"]).is_err());
+        assert!(
+            p(&["-i", "0"]).is_err() && p(&["--tab", "9"]).is_err() && p(&["--notify-after", "-1"]).is_err() && p(&["--nope"]).is_err() && p(&["-k"]).is_err()
+        );
     }
 }

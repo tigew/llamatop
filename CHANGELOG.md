@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0 - 2026-12-30
+
+- New Context tab: what fills the context, what came from the cache, and at which place a prompt changed so that it had to be read again.
+  The Live tab marks such requests with `↻`.
+- New History tab: read and write speed of each model with each of its settings, kept in `~/.local/share/llamatop/history.jsonl`.
+  Only numbers and flags are written. `--no-history` switches it off.
+- Notifications: a long answer is finished, a server crashed or hangs, VRAM or RAM is nearly full, a model repeats itself.
+  `a` or `--no-notify` switches them off, `--notify-after` sets how long an answer has to take.
+- A warning when a model repeats itself, or calls the same tool three times in a row.
+- Live tab: `c` copies code, `y` a message or answer, the right mouse button what is under it, and `S` saves the conversation as Markdown.
+- Tool calls in the XML forms of Qwen, GLM, DeepSeek, MiniMax and others are laid out as fields, like those in JSON.
+- Fixed: the request list of a server stayed empty if llamatop saw it before it had made its log file.
+
 ## 0.3.0 - 2026-12-29
 
 - Live tab: an outline of all requests and their parts, a scroll bar that shows them, and words, lines and time for each part.

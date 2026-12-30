@@ -172,6 +172,26 @@ enum Block {
     Math(String),
 }
 
+/// A piece of code in a text: its bytes there, and how it reads without marks, line numbers and
+/// escapes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Code {
+    pub a: usize,
+    pub b: usize,
+    pub text: String,
+}
+
+/// All the code in a finished text.
+pub fn code_blocks(text: &str, mode: Mode) -> Vec<Code> {
+    let mut f = Formatter::new(mode, Room::default());
+    f.blocks = Some(vec![]);
+    f.update(text, false);
+    let mut v = f.blocks.unwrap_or_default();
+    v.retain(|c| !c.text.trim().is_empty());
+    v.iter_mut().for_each(|c| c.text.truncate(c.text.trim_end().len()));
+    v
+}
+
 pub struct Formatter {
     mode: Mode,
     room: Room,
@@ -189,6 +209,8 @@ pub struct Formatter {
     inside: Option<usize>,
     /// the last ``` in the text
     last_fence: usize,
+    /// collects the code, for `code_blocks`
+    blocks: Option<Vec<Code>>,
     /// places of the lines that were coloured as code
     #[cfg(test)]
     code_at: Vec<(usize, bool)>,
@@ -209,6 +231,7 @@ impl Formatter {
             growing: false,
             inside: None,
             last_fence: 0,
+            blocks: None,
             #[cfg(test)]
             code_at: vec![],
         }
@@ -218,7 +241,7 @@ impl Formatter {
     pub fn update(&mut self, text: &str, growing: bool) {
         // with the end in sight some things look different, so all of it is done once more
         if text.len() < self.seen || self.mode == Mode::Call || self.growing && !growing {
-            *self = Formatter::new(self.mode, self.room);
+            *self = Formatter { blocks: self.blocks.take().map(|_| vec![]), ..Formatter::new(self.mode, self.room) };
         }
         if self.seen == 0 && !growing && matches!(self.mode, Mode::Markdown | Mode::Plain) {
             self.inside = starts_inside(text);
@@ -228,7 +251,7 @@ impl Formatter {
         self.seen = text.len();
         self.rows.truncate(self.kept);
         match self.mode {
-            Mode::Call if text.len() <= LONG_CALL => self.rows = call(text, self.room),
+            Mode::Call if text.len() <= LONG_CALL => self.rows = call(text, self.room, self.blocks.as_mut()),
             Mode::Code(l) => self.lines(text, growing, code::find(l)),
             _ => self.lines(text, growing, None),
         }
@@ -358,6 +381,16 @@ impl Formatter {
     #[allow(clippy::too_many_arguments)]
     fn code(&mut self, text: &str, a: usize, from: usize, b: usize, lang: Option<&'static Lang>, open: &mut Open, front: &[Piece]) {
         let s = &text[from..b];
+        if let Some(v) = &mut self.blocks {
+            match v.last_mut() {
+                Some(c) if c.b + 1 == a => {
+                    c.text.push('\n');
+                    c.text.push_str(s);
+                    c.b = b;
+                }
+                _ => v.push(Code { a, b, text: s.to_string() }),
+            }
+        }
         let rest = &text[b..];
         let rest = &rest[..code::floor(rest, 20_000)];
         let rest = &rest[..rest.find("\n```").unwrap_or(rest.len())];
@@ -1169,18 +1202,25 @@ fn table(text: &str, a: usize, w: usize) -> (Vec<Row>, usize) {
 
 /// "name {json}" as name and fields, one below the other. Strings are shown as the text they
 /// stand for, and as code if a path or the name of the field says so. The JSON may still be open.
-fn call(text: &str, room: Room) -> Vec<Row> {
+///
+/// Models that were trained on XML write <function=name><parameter=key>value</parameter></function>
+/// or something like it. That looks the same here.
+fn call(text: &str, room: Room, mut blocks: Option<&mut Vec<Code>>) -> Vec<Row> {
     let w = room.w.max(1);
     let mut out = vec![];
     let mut at = 0;
     while at < text.len() {
+        if let Some(end) = xml(text, at, room, &mut blocks, &mut out) {
+            at = end + (text[end..].len() - text[end..].trim_start().len());
+            continue;
+        }
         let line = text[at..].find('\n').map_or(text.len(), |i| at + i);
         let open = text[at..line].find(['{', '[']).map(|i| at + i);
         let name_end = open.unwrap_or(line);
         let name = Piece::src(at, name_end, Style::new().fg(Color::Yellow).bold());
         out.extend(flow(text, vec![name], &[], &[], w, true, at));
         at = match open {
-            Some(o) => json(text, o, room, &mut out),
+            Some(o) => json(text, o, room, &mut blocks, &mut out),
             None => line,
         };
         // the line break between two calls
@@ -1195,8 +1235,234 @@ fn call(text: &str, room: Room) -> Vec<Row> {
     out
 }
 
+/// A tag of an XML-style call, such as </parameter>, <parameter=key> or <invoke name="x">.
+struct Tag<'a> {
+    close: bool,
+    /// as it is in the text, with a namespace such as `｜DSML｜` or `ns:`
+    raw: &'a str,
+    word: &'a str,
+    /// the name in it
+    val: Option<(usize, usize)>,
+    end: usize,
+}
+
+fn tag(text: &str, at: usize) -> Option<Tag<'_>> {
+    let s = text[at..].strip_prefix('<')?;
+    let (close, s) = s.strip_prefix('/').map_or((false, s), |s| (true, s));
+    let from = text.len() - s.len();
+    let n = s.find(|c: char| !(c.is_alphanumeric() || "_-:.｜|".contains(c)))?;
+    let raw = &s[..n];
+    let word = raw.rsplit([':', '｜', '|']).next().unwrap_or(raw);
+    // a sign for "less than" is no tag
+    let len = s.char_indices().take(300).find(|c| c.1 == '>' || c.1 == '<').filter(|c| c.1 == '>')?.0;
+    let more = &s[n..len];
+    if word.is_empty() || !more.is_empty() && !more.starts_with([' ', '=', '\n']) {
+        return None;
+    }
+    let base = from + n;
+    let val = match more.strip_prefix('=') {
+        Some(v) => Some((base + 1, base + 1 + v.len())),
+        None => more.find("name=").map(|i| (base + i + 5, base + more[i + 5..].find(" string=").map_or(more.len(), |e| i + 5 + e))),
+    };
+    let val = val.map(|(a, b)| {
+        let v = &text[a..b];
+        let t = v.trim_start().trim_start_matches(['"', '\'']);
+        let a = b - t.len();
+        // more attributes can follow
+        let t = t.find(['"', '\'']).map_or(t, |e| &t[..e]);
+        (a, a + t.trim_end().len())
+    });
+    Some(Tag { close, raw, word, val, end: from + len + 1 })
+}
+
+/// One call in XML style that starts at `from`. Returns the place behind it, or None if this is
+/// something else.
+fn xml(text: &str, from: usize, room: Room, blocks: &mut Option<&mut Vec<Code>>, out: &mut Vec<Row>) -> Option<usize> {
+    const AROUND: [&str; 6] = ["tool_call", "tool_calls", "function_calls", "function_call", "tool_sep", "calls"];
+    // the name, and the tag that ends the call
+    let (name, mut at, end) = match tag(text, from) {
+        Some(t) if t.close || AROUND.contains(&t.word) && t.val.is_none() => return Some(t.end),
+        Some(t) if ["function", "invoke", "tool"].contains(&t.word) => (t.val?, t.end, t.raw),
+        Some(_) => return None,
+        // GLM: name<arg_key>key</arg_key><arg_value>value</arg_value>
+        None => {
+            let to = from + text[from..].char_indices().take(200).map(|c| c.0).find(|&i| text[from + i..].starts_with("<arg_key"))?;
+            let name = text[from..to].trim();
+            if name.is_empty() || name.contains(char::is_whitespace) {
+                return None;
+            }
+            (((from), from + name.len()), to, "tool_call")
+        }
+    };
+    out.extend(flow(text, vec![Piece::src(name.0, name.1, Style::new().fg(Color::Yellow).bold())], &[], &[], room.w.max(1), true, from));
+    let mut path_lang = None;
+    loop {
+        at += text[at..].len() - text[at..].trim_start().len();
+        let Some(t) = tag(text, at) else { return Some(at) };
+        if t.close {
+            at = t.end;
+            if t.raw == end {
+                return Some(at);
+            }
+            continue;
+        }
+        // another call begins, and this one has no end
+        if ["function", "invoke"].contains(&t.word) {
+            return Some(at);
+        }
+        // where the text ends that a tag began, and the place behind its last tag
+        let close = |t: &Tag| {
+            let mark = format!("</{}>", t.raw);
+            match text[t.end..].find(&mark) {
+                Some(n) => (t.end + n, t.end + n + mark.len(), true),
+                None => {
+                    // half of it may be there
+                    let half = mark.char_indices().skip(1).map(|c| c.0).filter(|&n| text[t.end..].ends_with(&mark[..n])).max();
+                    (text.len() - half.unwrap_or(0), text.len(), false)
+                }
+            }
+        };
+        let (mut a, mut b, next, closed) = match t.word {
+            _ if t.word.starts_with("arg_key") => {
+                let (_, next, closed) = close(&t);
+                at = next + (text[next..].len() - text[next..].trim_start().len());
+                match tag(text, at).filter(|v| closed && !v.close && v.word.starts_with("arg_value")) {
+                    Some(v) => {
+                        let (b, next, closed) = close(&v);
+                        (v.end, b, next, closed)
+                    }
+                    None => (next, next, next, false),
+                }
+            }
+            _ => {
+                let (b, next, closed) = close(&t);
+                (t.end, b, next, closed)
+            }
+        };
+        let key = match t.val {
+            Some(v) => text[v.0..v.1].to_string(),
+            None if t.word.starts_with("arg_key") => {
+                let k = &text[t.end..close(&t).0];
+                k.trim().to_string()
+            }
+            None => t.word.to_string(),
+        };
+        // the line breaks next to the tags do not belong to the value
+        if text[a..b].starts_with('\n') {
+            a += 1;
+        }
+        if text[a..b].ends_with('\n') {
+            b -= 1;
+        }
+        let head = t.end.min(a);
+        let mut cur = vec![Piece::own(at.min(head), at.min(head), "  ", DIM), Piece::own(at.min(head), head, format!("{key}: "), Style::new().fg(Color::Blue))];
+        let v = &text[a..b];
+        let nested = v.trim_start().starts_with(['{', '[']) && serde_json::from_str::<serde_json::Value>(v).is_ok_and(|v| v.is_object() || v.is_array());
+        if nested {
+            out.extend(flow(text, std::mem::take(&mut cur), &[], &[], room.w.max(1), true, head));
+            json(text, a + v.len() - v.trim_start().len(), room, blocks, out);
+        } else if serde_json::from_str::<serde_json::Value>(v).is_ok_and(|v| !v.is_string()) {
+            cur.push(Piece::src(a, b, Style::new().fg(Color::Cyan)));
+        } else {
+            let mut n = 0;
+            let lines = v.split('\n').map(|l| {
+                let from = n;
+                n += l.len() + 1;
+                Part { text: l.to_string(), map: vec![(0, a + from)], at: n - 1 }
+            });
+            let lines = Lines(lines.collect());
+            field(text, a, lines, closed, &key, &mut path_lang, 1, &mut cur, room, blocks, out);
+        }
+        if !cur.is_empty() {
+            let hang = [Piece::own(cur[0].a, cur[0].a, "    ", Style::new())];
+            let at = cur[0].a;
+            out.extend(flow(text, cur, &[], &hang, room.w.max(1), true, at));
+        }
+        at = next;
+    }
+}
+
+fn pad(n: usize) -> String {
+    "  ".repeat(n.clamp(1, 12))
+}
+
+/// The value of a field, from its lines: several lines get rows of their own, a single one goes
+/// behind the name in `cur`.
+#[allow(clippy::too_many_arguments)]
+fn field(
+    text: &str,
+    from: usize,
+    lines: Lines,
+    closed: bool,
+    key: &str,
+    path_lang: &mut Option<&'static Lang>,
+    depth: usize,
+    cur: &mut Vec<Piece>,
+    room: Room,
+    blocks: &mut Option<&mut Vec<Code>>,
+    out: &mut Vec<Row>,
+) {
+    let w = room.w.max(1);
+    let k = key.to_ascii_lowercase();
+    if ["path", "file", "filename", "file_path", "filepath", "target_file"].contains(&k.as_str()) {
+        *path_lang = code::find_path(&lines.concat_text());
+    }
+    let lang = match k.as_str() {
+        "command" | "cmd" | "script" | "shell" => code::find("sh"),
+        "patch" | "diff" => code::find("diff"),
+        "sql" | "query" if lines.0.len() > 1 || k == "sql" => code::find("sql"),
+        "code" if path_lang.is_none() => guess::lang(&lines.join()).map(|n| n.0).or(code::find("?")),
+        k if ["content", "text", "code", "old", "new"].iter().any(|x| k.contains(x)) => *path_lang,
+        _ => None,
+    };
+    if k == "language" || k == "lang" {
+        *path_lang = code::find(&lines.concat_text());
+    }
+    let green = Style::new().fg(Color::Green);
+    let mut state = Open::No;
+    let joined = lines.join();
+    let code_like = lines.0.len() > 1 && guess::share(&joined).is_some_and(|s| s > 0.5);
+    let lang = lang.or_else(|| {
+        if joined.contains("\n+") && k == "input" {
+            code::find("diff")
+        } else if code_like {
+            guess::lang(&joined).map(|n| n.0)
+        } else {
+            None
+        }
+    });
+    let many = lines.0.len() > 1;
+    if many && !cur.is_empty() {
+        let at = cur[0].a;
+        let hang = [Piece::own(at, at, pad(depth + 1), Style::new())];
+        out.extend(flow(text, std::mem::take(cur), &[], &hang, w, true, at));
+    }
+    if let Some(b) = blocks.as_mut().filter(|_| many || lang.is_some()) {
+        let last = lines.0.last().map_or(from, |l| l.place(l.text.len()));
+        b.push(Code { a: from, b: last, text: joined.clone() });
+    }
+    let bar = [Piece::own(from, from, pad(depth) + "│ ", DIM)];
+    for l in &lines.0 {
+        let mut p: Vec<Piece> = match lang.filter(|_| l.text.len() < LONG_LINE) {
+            Some(g) => {
+                let part = |x: (usize, usize, Style)| Piece::own(l.place(x.0), l.place(x.1), &l.text[x.0..x.1], x.2);
+                code::colour(g, &l.text, &mut state, closed.then_some(&joined[l.at..])).into_iter().map(part).collect()
+            }
+            None => vec![Piece::own(l.place(0), l.place(l.text.len()), l.text.as_str(), green)],
+        };
+        tabs(text, &mut p);
+        if many && lang.is_some() {
+            out.extend(code_rows(text, p, &bar, room, l.place(0)));
+        } else if many {
+            out.extend(flow(text, p, &bar, &bar, w, true, l.place(0)));
+        } else {
+            cur.extend(p);
+        }
+    }
+}
+
 /// Returns the place behind the value.
-fn json(text: &str, from: usize, room: Room, out: &mut Vec<Row>) -> usize {
+fn json(text: &str, from: usize, room: Room, blocks: &mut Option<&mut Vec<Code>>, out: &mut Vec<Row>) -> usize {
     let w = room.w.max(1);
     let t = text.as_bytes();
     // for each open bracket: is it an object
@@ -1205,7 +1471,6 @@ fn json(text: &str, from: usize, room: Room, out: &mut Vec<Row>) -> usize {
     let mut key = String::new();
     let mut path_lang = None;
     let mut i = from;
-    let pad = |n: usize| "  ".repeat(n.clamp(1, 12));
     let flush = |cur: &mut Vec<Piece>, depth: usize, out: &mut Vec<Row>| {
         if !cur.is_empty() {
             let at = cur[0].a;
@@ -1269,56 +1534,7 @@ fn json(text: &str, from: usize, room: Room, out: &mut Vec<Row>) -> usize {
                     i = e;
                     continue;
                 }
-                let k = key.to_ascii_lowercase();
-                if ["path", "file", "filename", "file_path", "filepath", "target_file"].contains(&k.as_str()) {
-                    path_lang = code::find_path(&lines.concat_text());
-                }
-                let lang = match k.as_str() {
-                    "command" | "cmd" | "script" | "shell" => code::find("sh"),
-                    "patch" | "diff" => code::find("diff"),
-                    "sql" | "query" if lines.0.len() > 1 || k == "sql" => code::find("sql"),
-                    "code" if path_lang.is_none() => guess::lang(&lines.join()).map(|n| n.0).or(code::find("?")),
-                    k if ["content", "text", "code", "old", "new"].iter().any(|x| k.contains(x)) => path_lang,
-                    _ => None,
-                };
-                if k == "language" || k == "lang" {
-                    path_lang = code::find(&lines.concat_text());
-                }
-                let green = Style::new().fg(Color::Green);
-                let mut state = Open::No;
-                let joined = lines.join();
-                let code_like = lines.0.len() > 1 && guess::share(&joined).is_some_and(|s| s > 0.5);
-                let lang = lang.or_else(|| {
-                    if joined.contains("\n+") && k == "input" {
-                        code::find("diff")
-                    } else if code_like {
-                        guess::lang(&joined).map(|n| n.0)
-                    } else {
-                        None
-                    }
-                });
-                let many = lines.0.len() > 1;
-                if many {
-                    flush(&mut cur, open.len(), out);
-                }
-                let bar = [Piece::own(i, i, pad(open.len()) + "│ ", DIM)];
-                for l in &lines.0 {
-                    let mut p: Vec<Piece> = match lang.filter(|_| l.text.len() < LONG_LINE) {
-                        Some(g) => {
-                            let part = |x: (usize, usize, Style)| Piece::own(l.place(x.0), l.place(x.1), &l.text[x.0..x.1], x.2);
-                            code::colour(g, &l.text, &mut state, closed.then_some(&joined[l.at..])).into_iter().map(part).collect()
-                        }
-                        None => vec![Piece::own(l.place(0), l.place(l.text.len()), l.text.as_str(), green)],
-                    };
-                    tabs(text, &mut p);
-                    if many && lang.is_some() {
-                        out.extend(code_rows(text, p, &bar, room, l.place(0)));
-                    } else if many {
-                        out.extend(flow(text, p, &bar, &bar, w, true, l.place(0)));
-                    } else {
-                        cur.extend(p);
-                    }
-                }
+                field(text, i, lines, closed, &key, &mut path_lang, open.len(), &mut cur, room, blocks, out);
                 i = e;
             }
         }
@@ -1436,6 +1652,46 @@ mod tests {
         assert_eq!(md("so $x^2$ costs $5 and $6\n$$\n\\frac{1}{2}\n$$\n\\[ a \\le b \\]"), ["so x² costs $5 and $6", "    1/2", "    a ≤ b"]);
         assert_eq!(md("a_b_c 2*3*4 \\*no\\* [t](http://u) &lt;"), ["a_b_c 234 *no* t (http://u) <"]);
         assert_eq!(md("\\(a \\to b\\) x"), ["a → b x"]);
+    }
+
+    #[test]
+    fn calls_in_xml() {
+        let want = ["write", "  path: a.rs", "  content:", "  │ fn main() {", "  │ }", "  n: 3", "ls", "  dir: /tmp"];
+        let qwen = "<tool_call>\n<function=write>\n<parameter=path>\na.rs\n</parameter>\n<parameter=content>\nfn main() {\n}\n</parameter>\n<parameter=n>\n3\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=ls>\n<parameter=dir>\n/tmp\n</parameter>\n</function>\n</tool_call>";
+        let invoke = "<X:function_calls>\n<X:invoke name=\"write\">\n<X:parameter name=\"path\" string=\"true\">a.rs</X:parameter>\n<X:parameter name=\"content\">fn main() {\n}</X:parameter>\n<X:parameter name=\"n\" string=\"false\">3</X:parameter>\n</X:invoke>\n<X:invoke name=\"ls\"><X:parameter name=\"dir\">/tmp</X:parameter></X:invoke></X:function_calls>";
+        let glm = "write\n<arg_key>path</arg_key>\n<arg_value>a.rs</arg_value>\n<arg_key>content</arg_key><arg_value>fn main() {\n}</arg_value><arg_key>n</arg_key><arg_value>3</arg_value></tool_call><tool_call>ls<arg_key>dir</arg_key><arg_value>/tmp</arg_value></tool_call>";
+        let children = "<invoke name='write'><path>a.rs</path><content>fn main() {\n}</content><n>3</n></invoke><invoke name='ls'><dir>/tmp</dir></invoke>";
+        for s in [qwen.to_string(), invoke.replace("X:", "ns:"), invoke.replace("X:", "｜DSML｜"), invoke.replace("X:", ""), glm.into(), children.into()] {
+            assert_eq!(rows(Mode::Call, &s, 60), want, "{s}");
+            assert_eq!(code_blocks(&s, Mode::Call).iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["fn main() {\n}"], "{s}");
+            // as it comes in: never a panic, places in order, and no half of a tag at the end of a value
+            for n in (0..s.len()).filter(|&n| s.is_char_boundary(n)) {
+                let mut f = Formatter::new(Mode::Call, Room::default());
+                f.update(&s[..n], true);
+                assert!(f.rows.windows(2).all(|r| r[0].at <= r[1].at), "{}", &s[..n]);
+                let l: Vec<String> = f.rows.iter().map(|r| r.line(&s[..n], usize::MAX, Style::new(), 0).to_string()).collect();
+                assert!(!l.iter().any(|l| l.contains("a.rs<") || l.contains("}<")), "{l:?}");
+            }
+        }
+        assert_eq!(
+            rows(Mode::Call, "<function=f>\n<parameter=l>\n[{\"a\": 1}]\n</parameter>\n<parameter=s>\na < b\n\nc\n</parameter>", 60),
+            ["f", "  l:", "  -", "    a: 1", "  s:", "  │ a < b", "  │", "  │ c"]
+        );
+        // no call at all
+        for s in ["a < b", "<", "</", "<b>x</b>", "<function>", "<arg_key>", "x y<arg_key>k</arg_key>", "<｜｜>", "<function=>"] {
+            assert!(rows(Mode::Call, s, 60).len() < 4, "{s}");
+        }
+    }
+
+    #[test]
+    fn code_to_copy() {
+        let of = |s: &str, m| code_blocks(s, m).into_iter().map(|c| c.text).collect::<Vec<_>>();
+        let s = "Do:\n```sh\nls\n\n  pwd\n```\nand\n- so\n  ```py\n  x = 1\n  ```\n";
+        assert_eq!(of(s, Mode::Markdown), ["ls\n\n  pwd", "x = 1"]);
+        let c = &code_blocks(s, Mode::Markdown)[0];
+        assert_eq!(&s[c.a..c.b], "ls\n\n  pwd");
+        assert_eq!(of("sh {\"command\": \"echo \\\"a\\\"\", \"n\": \"x\"}\nsh {\"cmd\": \"b\\nc\"}", Mode::Call), ["echo \"a\"", "b\nc"]);
+        assert!(of("only words", Mode::Markdown).is_empty());
     }
 
     #[test]
