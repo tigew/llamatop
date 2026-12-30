@@ -102,9 +102,14 @@ pub struct Group {
     pub cached: u64,
     pub all_read: u64,
     pub drafts: (u64, u64),
+    /// tokens in the context at the end of the largest request
+    pub largest: u64,
 }
 
 impl Group {
+    pub fn written(&self) -> u64 {
+        self.wrote.0
+    }
     pub fn read_tps(&self) -> Option<f64> {
         (self.read.1 > 0.0).then(|| self.read.0 as f64 * 1000.0 / self.read.1)
     }
@@ -122,6 +127,10 @@ impl Group {
         }
         if r.gen_tok >= 20 {
             self.wrote = (self.wrote.0 + r.gen_tok, self.wrote.1 + r.gen_ms);
+        }
+        // without the cached part it is not known
+        if let Some(c) = r.cached {
+            self.largest = self.largest.max(c + r.prompt_tok + r.gen_tok);
         }
         self.cached += r.cached.unwrap_or(0);
         self.all_read += r.prompt_tok;

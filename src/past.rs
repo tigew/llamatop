@@ -2,9 +2,13 @@
 
 use crate::context::from_row;
 use crate::history::Group;
-use crate::ui::{BAD, Bar, DIM, GEN, OK, PROMPT, WARN, clock, count, day, draw_bar, panel, position, speed};
+use crate::starts::{DAYS, Report, whole};
+use crate::ui::{BAD, Bar, DIM, GEN, OK, PROMPT, WARN, clock, count, day, draw_bar, dur, panel, position, speed};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
+
+/// columns of the panel about starts
+const STARTS: u16 = 74;
 
 /// The one to compare with: the same model with other settings, or else another model.
 fn rival(v: &[Group], chosen: usize) -> Option<&Group> {
@@ -30,8 +34,38 @@ fn better(new: Option<f64>, old: Option<f64>) -> Span<'static> {
     }
 }
 
+fn secs(s: f64) -> String {
+    dur(if s < 10.0 { s } else { s.round() })
+}
+
+fn starts_text(r: &Report, now: f64) -> Vec<Line<'static>> {
+    let mut v = vec![Line::from(vec![
+        format!(" {} starts", r.starts).bold(),
+        format!("  {} of loading, {} each, {} at most", dur(r.loading), secs(r.mean), secs(r.longest)).into(),
+    ])];
+    let mut l: Vec<Span> = vec![format!(" today {}, {} of loading", r.today.0, dur(r.today.1)).into()];
+    if let Some(n) = &r.newest {
+        l.push(format!("   last {} {}", when(n.at, now), n.model).fg(DIM));
+    }
+    v.push(l.into());
+    let Some(idle) = r.idle else {
+        v.push(" No fixed time without work shows after which they stop".fg(DIM).into());
+        return v;
+    };
+    v.push(format!(" {:.24} stops after {} idle, came back {} times", r.model, dur(idle.round()), r.again).fg(DIM).into());
+    let best = r.best().map(|b| b.limit);
+    if r.again > 0 && !r.savings.is_empty() {
+        v.push(" if it stayed for   that saves             and uses memory for".fg(DIM).into());
+        for s in r.savings.iter().take(5) {
+            let t = format!(" {:<17} {:<22} {} more", whole(s.limit), format!("{} starts, {}", s.starts, dur(s.loading.round())), dur(s.extra));
+            v.push(if Some(s.limit) == best { t.fg(OK).bold().into() } else { t.into() });
+        }
+    }
+    v
+}
+
 /// Returns the scroll bar, and where the rows are with the number of the first one.
-pub fn draw(f: &mut Frame, a: Rect, v: &[Group], chosen: usize, place: &str, now: f64) -> (Option<Bar>, Rect, usize) {
+pub fn draw(f: &mut Frame, a: Rect, v: &[Group], chosen: usize, place: &str, starts: Option<&Report>, now: f64) -> (Option<Bar>, Rect, usize) {
     if v.is_empty() {
         let t = "\n Nothing yet. Each finished request adds its speed here, sorted by model and settings.\n Only numbers and settings are kept, never text.";
         f.render_widget(Paragraph::new(t).fg(DIM).block(panel("History".bold()).title_bottom(Line::from(format!(" {place} ")).fg(DIM))), a);
@@ -66,9 +100,10 @@ pub fn draw(f: &mut Frame, a: Rect, v: &[Group], chosen: usize, place: &str, now
         if new { format!("+ {x}").fg(OK).bold() } else { x.clone().into() }
     });
     let mut s: Vec<Span> = vec![];
+    let room = a.width as usize - if starts.is_some() && a.width >= 130 { STARTS as usize } else { 0 };
     let mut width = 0;
     for x in flags.chain(gone.iter().map(|x| format!("- {x}").fg(BAD))) {
-        if width > 0 && width + x.width() + 4 > a.width as usize {
+        if width > 0 && width + x.width() + 4 > room {
             info.push(std::mem::take(&mut s).into());
             width = 0;
         }
@@ -76,9 +111,18 @@ pub fn draw(f: &mut Frame, a: Rect, v: &[Group], chosen: usize, place: &str, now
         s.extend([" ".into(), x, "  ".into()]);
     }
     info.push(s.into());
-    let h = (info.len() as u16 + 2).min(a.height / 2);
+    // the starts are beside it, or below if there is room
+    let starts = starts.map(|s| starts_text(s, now));
+    let side = starts.as_ref().filter(|_| a.width >= 130).map_or(0, |s| s.len() as u16);
+    let below = starts.as_ref().filter(|_| side == 0 && a.height >= 30).map_or(0, |s| s.len() as u16 + 2);
+    let h = ((info.len() as u16).max(side) + 2).min(a.height / 2);
     let info = Paragraph::new(info);
-    let [top, low] = Layout::vertical([Constraint::Min(4), Constraint::Length(h)]).areas(a);
+    let [top, low, under] = Layout::vertical([Constraint::Min(4), Constraint::Length(h), Constraint::Length(below)]).areas(a);
+    let [low, right] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(if side > 0 { STARTS } else { 0 })]).areas(low);
+    if let Some(s) = starts {
+        let title = vec!["Starts".bold(), format!("  of all models, the last {DAYS} days").fg(DIM)];
+        f.render_widget(Paragraph::new(s).block(panel(title)), if side > 0 { right } else { under });
+    }
 
     let vis = top.height.saturating_sub(3) as usize;
     let from = from_row(chosen, vis, v.len());

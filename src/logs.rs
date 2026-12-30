@@ -83,6 +83,10 @@ pub struct LogState {
     pub last_error: Option<Line>,
     /// true once a request was seen, so an empty `active` means idle
     pub tracks_requests: bool,
+    /// layers on the GPU, and all of them
+    pub offloaded: Option<(u64, u64)>,
+    /// when this server loaded its model
+    pub starts: crate::starts::Parser,
 }
 
 impl LogState {
@@ -114,6 +118,14 @@ impl LogState {
             _ => {}
         }
         self.track(text, at.unwrap_or(now));
+        self.starts.feed(0, at.unwrap_or(now), text);
+        if text.contains("layers to GPU")
+            && let Some((a, b)) = text.split_once("offloaded ").and_then(|t| t.1.split(' ').next()?.split_once('/'))
+            && let (Ok(a), Ok(b)) = (a.parse(), b.parse())
+        {
+            // a draft model has its own line, after the one of the main model
+            self.offloaded = self.offloaded.or(Some((a, b)));
+        }
         self.lines.push_back(line);
         if self.lines.len() > MAX_LINES {
             self.lines.pop_front();

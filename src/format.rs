@@ -5,6 +5,7 @@
 //! the text it stands for, so that the cursor of the Live tab can run through it.
 
 use crate::code::{self, Lang, Named, Open};
+use crate::edits::{self, Files, Sign};
 use crate::guess::{self, Looks};
 use crate::latex;
 use crate::pics::{self, MARK, Picture, State};
@@ -198,6 +199,8 @@ pub struct Formatter {
     w: usize,
     /// there are pictures, or places for them
     pub pictures: bool,
+    /// what is known of the files that a call may change
+    pub files: Arc<Files>,
     pub rows: Vec<Row>,
     /// the text up to here is done: that many rows, and this block goes on
     done: usize,
@@ -223,6 +226,7 @@ impl Formatter {
             room,
             w: room.w.max(1),
             pictures: false,
+            files: Arc::default(),
             rows: vec![],
             done: 0,
             kept: 0,
@@ -241,7 +245,7 @@ impl Formatter {
     pub fn update(&mut self, text: &str, growing: bool) {
         // with the end in sight some things look different, so all of it is done once more
         if text.len() < self.seen || self.mode == Mode::Call || self.growing && !growing {
-            *self = Formatter { blocks: self.blocks.take().map(|_| vec![]), ..Formatter::new(self.mode, self.room) };
+            *self = Formatter { blocks: self.blocks.take().map(|_| vec![]), files: self.files.clone(), ..Formatter::new(self.mode, self.room) };
         }
         if self.seen == 0 && !growing && matches!(self.mode, Mode::Markdown | Mode::Plain) {
             self.inside = starts_inside(text);
@@ -251,7 +255,7 @@ impl Formatter {
         self.seen = text.len();
         self.rows.truncate(self.kept);
         match self.mode {
-            Mode::Call if text.len() <= LONG_CALL => self.rows = call(text, self.room, self.blocks.as_mut()),
+            Mode::Call if text.len() <= LONG_CALL => self.rows = call(text, self.room, &self.files, self.blocks.as_mut()),
             Mode::Code(l) => self.lines(text, growing, code::find(l)),
             _ => self.lines(text, growing, None),
         }
@@ -1205,12 +1209,12 @@ fn table(text: &str, a: usize, w: usize) -> (Vec<Row>, usize) {
 ///
 /// Models that were trained on XML write <function=name><parameter=key>value</parameter></function>
 /// or something like it. That looks the same here.
-fn call(text: &str, room: Room, mut blocks: Option<&mut Vec<Code>>) -> Vec<Row> {
+fn call(text: &str, room: Room, files: &Files, mut blocks: Option<&mut Vec<Code>>) -> Vec<Row> {
     let w = room.w.max(1);
     let mut out = vec![];
     let mut at = 0;
     while at < text.len() {
-        if let Some(end) = xml(text, at, room, &mut blocks, &mut out) {
+        if let Some(end) = xml(text, at, room, files, &mut blocks, &mut out) {
             at = end + (text[end..].len() - text[end..].trim_start().len());
             continue;
         }
@@ -1220,7 +1224,7 @@ fn call(text: &str, room: Room, mut blocks: Option<&mut Vec<Code>>) -> Vec<Row> 
         let name = Piece::src(at, name_end, Style::new().fg(Color::Yellow).bold());
         out.extend(flow(text, vec![name], &[], &[], w, true, at));
         at = match open {
-            Some(o) => json(text, o, room, &mut blocks, &mut out),
+            Some(o) => json(text, o, room, files, &mut blocks, &mut out),
             None => line,
         };
         // the line break between two calls
@@ -1277,7 +1281,7 @@ fn tag(text: &str, at: usize) -> Option<Tag<'_>> {
 
 /// One call in XML style that starts at `from`. Returns the place behind it, or None if this is
 /// something else.
-fn xml(text: &str, from: usize, room: Room, blocks: &mut Option<&mut Vec<Code>>, out: &mut Vec<Row>) -> Option<usize> {
+fn xml(text: &str, from: usize, room: Room, files: &Files, blocks: &mut Option<&mut Vec<Code>>, out: &mut Vec<Row>) -> Option<usize> {
     const AROUND: [&str; 6] = ["tool_call", "tool_calls", "function_calls", "function_call", "tool_sep", "calls"];
     // the name, and the tag that ends the call
     let (name, mut at, end) = match tag(text, from) {
@@ -1295,7 +1299,7 @@ fn xml(text: &str, from: usize, room: Room, blocks: &mut Option<&mut Vec<Code>>,
         }
     };
     out.extend(flow(text, vec![Piece::src(name.0, name.1, Style::new().fg(Color::Yellow).bold())], &[], &[], room.w.max(1), true, from));
-    let mut path_lang = None;
+    let mut known = Fields { lang: None, path: String::new(), old: None, files };
     loop {
         at += text[at..].len() - text[at..].trim_start().len();
         let Some(t) = tag(text, at) else { return Some(at) };
@@ -1360,7 +1364,7 @@ fn xml(text: &str, from: usize, room: Room, blocks: &mut Option<&mut Vec<Code>>,
         let nested = v.trim_start().starts_with(['{', '[']) && serde_json::from_str::<serde_json::Value>(v).is_ok_and(|v| v.is_object() || v.is_array());
         if nested {
             out.extend(flow(text, std::mem::take(&mut cur), &[], &[], room.w.max(1), true, head));
-            json(text, a + v.len() - v.trim_start().len(), room, blocks, out);
+            json(text, a + v.len() - v.trim_start().len(), room, files, blocks, out);
         } else if serde_json::from_str::<serde_json::Value>(v).is_ok_and(|v| !v.is_string()) {
             cur.push(Piece::src(a, b, Style::new().fg(Color::Cyan)));
         } else {
@@ -1371,7 +1375,7 @@ fn xml(text: &str, from: usize, room: Room, blocks: &mut Option<&mut Vec<Code>>,
                 Part { text: l.to_string(), map: vec![(0, a + from)], at: n - 1 }
             });
             let lines = Lines(lines.collect());
-            field(text, a, lines, closed, &key, &mut path_lang, 1, &mut cur, room, blocks, out);
+            field(text, a, lines, closed, &key, &mut known, 1, &mut cur, room, blocks, out);
         }
         if !cur.is_empty() {
             let hang = [Piece::own(cur[0].a, cur[0].a, "    ", Style::new())];
@@ -1386,6 +1390,179 @@ fn pad(n: usize) -> String {
     "  ".repeat(n.clamp(1, 12))
 }
 
+/// What the fields before told.
+struct Fields<'a> {
+    lang: Option<&'static Lang>,
+    path: String,
+    /// the text that will be replaced, and the rows that were there before it
+    old: Option<(Lines, usize)>,
+    files: &'a Files,
+}
+
+/// A field that changes a file is shown as a diff. False if this is none.
+#[allow(clippy::too_many_arguments)]
+fn edit(
+    text: &str,
+    from: usize,
+    lines: &Lines,
+    closed: bool,
+    key: &str,
+    known: &mut Fields,
+    depth: usize,
+    cur: &mut Vec<Piece>,
+    room: Room,
+    blocks: &mut Option<&mut Vec<Code>>,
+    out: &mut Vec<Row>,
+) -> bool {
+    let all = |l: &Lines| -> Vec<String> { if l.0.len() == 1 && l.0[0].text.is_empty() { vec![] } else { l.0.iter().map(|l| l.text.clone()).collect() } };
+    let own = all(lines);
+    let own: Vec<&str> = own.iter().map(String::as_str).collect();
+    // a place in the text, for a place in some lines
+    let place = |l: &Lines, at: (usize, usize)| l.0.get(at.0).map_or(from, |l| l.place(at.1.min(l.text.len())));
+    if ["input", "patch", "diff"].contains(&key) {
+        let Some(v) = edits::patch(&own, closed, known.files) else { return false };
+        cur.clear();
+        diff(text, &v, &|_, at| place(lines, at), known.lang, depth, room, blocks, out);
+        return true;
+    }
+    if edits::OLD.contains(&key) {
+        known.old = Some((Lines(lines.0.iter().map(|p| Part { text: p.text.clone(), map: p.map.clone(), at: p.at }).collect()), out.len()));
+        let v = edits::replace(&own, None, &known.path, known.files);
+        cur.clear();
+        diff(text, &v, &|_, at| place(lines, at), known.lang, depth, room, &mut None, out);
+        return true;
+    }
+    if edits::NEW.contains(&key)
+        && let Some((old, n)) = known.old.take()
+    {
+        out.truncate(n);
+        let gone = all(&old);
+        let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
+        let v = edits::replace(&gone, Some((&own, closed)), &known.path, known.files);
+        // the lines before the first change are placed with the old ones
+        let first = v.iter().position(|l| l.typed).unwrap_or(0);
+        cur.clear();
+        diff(text, &v, &|i, at| place(if v[i].sign == Sign::Old || i < first { &old } else { lines }, at), known.lang, depth, room, blocks, out);
+        return true;
+    }
+    false
+}
+
+/// Rows of a diff the way oh-my-pi draws them: "+12│text", with the words that changed in reverse.
+/// `place`: the place in the text for the place of a line, by the number of that line.
+#[allow(clippy::too_many_arguments)]
+fn diff(
+    text: &str,
+    v: &[edits::Line],
+    place: &dyn Fn(usize, (usize, usize)) -> usize,
+    lang: Option<&'static Lang>,
+    depth: usize,
+    room: Room,
+    blocks: &mut Option<&mut Vec<Code>>,
+    out: &mut Vec<Row>,
+) {
+    const NEW: Style = Style::new().fg(Color::Green);
+    const OLD: Style = Style::new().fg(Color::Red);
+    let digits = v.iter().filter(|l| l.sign != Sign::File).filter_map(|l| l.no).max().unwrap_or(0).to_string().len().max(3);
+    let mut lang = lang;
+    let mut open = Open::No;
+    // new lines that belong together, to be copied
+    let mut code: Option<Code> = None;
+    let mut give = |c: Option<Code>| {
+        if let (Some(b), Some(c)) = (blocks.as_mut(), c) {
+            b.push(c);
+        }
+    };
+    let mut at = out.last().map_or(0, |r| r.at);
+    for (i, l) in v.iter().enumerate() {
+        let start = place(i, l.at);
+        at = at.max(start);
+        // places of a part of the line
+        let part = |r: std::ops::Range<usize>| match l.typed {
+            true => (place(i, (l.at.0, l.at.1 + r.start)), place(i, (l.at.0, l.at.1 + r.end))),
+            false => (at, at),
+        };
+        if matches!(l.sign, Sign::Gap | Sign::File) {
+            give(code.take());
+        }
+        if l.sign != Sign::Same {
+            open = Open::No;
+        }
+        let own = |s: String, st| Piece::own(at, at, s, st);
+        let sign = match l.sign {
+            Sign::File => {
+                lang = code::find_path(&l.text);
+                let (new, old) = edits::counts(l);
+                let mut p = vec![own(pad(depth) + &l.text, Style::new().fg(Color::Blue).bold())];
+                p.extend((new > 0).then(|| own(format!("  +{new}"), NEW)));
+                p.extend((old > 0).then(|| own(format!("  -{old}"), OLD)));
+                out.push(Row { at, pieces: p, ..Row::default() });
+                continue;
+            }
+            Sign::Gap => {
+                out.push(Row { at, pieces: vec![own(format!("{}{:>w$}", pad(depth), "⋯", w = digits + 1), DIM)], ..Row::default() });
+                continue;
+            }
+            Sign::New => "+",
+            Sign::Old => "-",
+            Sign::Same | Sign::Note => "",
+        };
+        let st = match l.sign {
+            Sign::New => NEW,
+            Sign::Old => OLD,
+            _ => DIM,
+        };
+        let no = l.no.map_or(String::new(), |n| n.to_string());
+        let front = [own(pad(depth), DIM), own(format!("{:>w$}│", format!("{sign}{no}"), w = digits + 1), st)];
+        let mut p: Vec<Piece> = vec![];
+        match l.sign {
+            Sign::Same if l.text.len() < LONG_LINE && lang.is_some() => {
+                for (a, b, st) in code::colour(lang.unwrap(), &l.text, &mut open, None) {
+                    let r = part(a..b);
+                    p.push(Piece::own(r.0, r.1, &l.text[a..b], st.add_modifier(Modifier::DIM)));
+                }
+            }
+            Sign::New | Sign::Old => {
+                // the indentation is made visible
+                let n = l.text.len() - l.text.trim_start_matches([' ', '\t']).len();
+                let r = part(0..n);
+                p.push(Piece::own(r.0, r.1, l.text[..n].replace(' ', "·").replace('\t', "  → "), DIM));
+                let mut done = n;
+                for m in &l.marks {
+                    for (a, b, st) in [(done, m.start, st), (m.start, m.end, st.add_modifier(Modifier::REVERSED))] {
+                        if a < b {
+                            let r = part(a..b);
+                            p.push(Piece::own(r.0, r.1, &l.text[a..b], st));
+                        }
+                    }
+                    done = m.end.max(done);
+                }
+                let r = part(done..l.text.len());
+                p.push(Piece::own(r.0, r.1, &l.text[done..], st));
+            }
+            _ => {
+                let r = part(0..l.text.len());
+                p.push(Piece::own(r.0, r.1, l.text.as_str(), DIM));
+            }
+        }
+        if l.sign == Sign::New {
+            let r = part(0..l.text.len());
+            match &mut code {
+                Some(c) => {
+                    c.text = std::mem::take(&mut c.text) + "\n" + &l.text;
+                    c.b = r.1;
+                }
+                None => code = Some(Code { a: r.0, b: r.1, text: l.text.clone() }),
+            }
+        }
+        tabs(text, &mut p);
+        let rows = code_rows(text, p, &front, room, at);
+        at = rows.last().map_or(at, |r| r.at);
+        out.extend(rows);
+    }
+    give(code);
+}
+
 /// The value of a field, from its lines: several lines get rows of their own, a single one goes
 /// behind the name in `cur`.
 #[allow(clippy::too_many_arguments)]
@@ -1395,7 +1572,7 @@ fn field(
     lines: Lines,
     closed: bool,
     key: &str,
-    path_lang: &mut Option<&'static Lang>,
+    known: &mut Fields,
     depth: usize,
     cur: &mut Vec<Piece>,
     room: Room,
@@ -1405,18 +1582,22 @@ fn field(
     let w = room.w.max(1);
     let k = key.to_ascii_lowercase();
     if ["path", "file", "filename", "file_path", "filepath", "target_file"].contains(&k.as_str()) {
-        *path_lang = code::find_path(&lines.concat_text());
+        known.path = lines.concat_text();
+        known.lang = code::find_path(&known.path);
+    }
+    if edit(text, from, &lines, closed, key, known, depth, cur, room, blocks, out) {
+        return;
     }
     let lang = match k.as_str() {
         "command" | "cmd" | "script" | "shell" => code::find("sh"),
         "patch" | "diff" => code::find("diff"),
         "sql" | "query" if lines.0.len() > 1 || k == "sql" => code::find("sql"),
-        "code" if path_lang.is_none() => guess::lang(&lines.join()).map(|n| n.0).or(code::find("?")),
-        k if ["content", "text", "code", "old", "new"].iter().any(|x| k.contains(x)) => *path_lang,
+        "code" if known.lang.is_none() => guess::lang(&lines.join()).map(|n| n.0).or(code::find("?")),
+        k if ["content", "text", "code", "old", "new"].iter().any(|x| k.contains(x)) => known.lang,
         _ => None,
     };
     if k == "language" || k == "lang" {
-        *path_lang = code::find(&lines.concat_text());
+        known.lang = code::find(&lines.concat_text());
     }
     let green = Style::new().fg(Color::Green);
     let mut state = Open::No;
@@ -1462,14 +1643,14 @@ fn field(
 }
 
 /// Returns the place behind the value.
-fn json(text: &str, from: usize, room: Room, blocks: &mut Option<&mut Vec<Code>>, out: &mut Vec<Row>) -> usize {
+fn json(text: &str, from: usize, room: Room, files: &Files, blocks: &mut Option<&mut Vec<Code>>, out: &mut Vec<Row>) -> usize {
     let w = room.w.max(1);
     let t = text.as_bytes();
     // for each open bracket: is it an object
     let mut open: Vec<bool> = vec![];
     let mut cur: Vec<Piece> = vec![];
     let mut key = String::new();
-    let mut path_lang = None;
+    let mut known = Fields { lang: None, path: String::new(), old: None, files };
     let mut i = from;
     let flush = |cur: &mut Vec<Piece>, depth: usize, out: &mut Vec<Row>| {
         if !cur.is_empty() {
@@ -1534,7 +1715,7 @@ fn json(text: &str, from: usize, room: Room, blocks: &mut Option<&mut Vec<Code>>
                     i = e;
                     continue;
                 }
-                field(text, i, lines, closed, &key, &mut path_lang, open.len(), &mut cur, room, blocks, out);
+                field(text, i, lines, closed, &key, &mut known, open.len(), &mut cur, room, blocks, out);
                 i = e;
             }
         }
@@ -1680,6 +1861,76 @@ mod tests {
         // no call at all
         for s in ["a < b", "<", "</", "<b>x</b>", "<function>", "<arg_key>", "x y<arg_key>k</arg_key>", "<｜｜>", "<function=>"] {
             assert!(rows(Mode::Call, s, 60).len() < 4, "{s}");
+        }
+    }
+
+    #[test]
+    fn edits_as_diffs() {
+        let msg = |r: &str, t: &str| Arc::new((r.to_string(), t.to_string()));
+        let read = "[src/a.py#A1B2]\n1:def greet(name):\n2:    msg = \"Hello, \" + name\n3:    print(msg)\n4:";
+        let files = Arc::new(Files::of(&[msg("tool call", "read {\"path\": \"src/a.py\"}"), msg("tool", read)]));
+        let get = |s: &str, growing| {
+            let mut f = Formatter::new(Mode::Call, Room { w: 60, wrap: false, ..Room::default() });
+            f.files = files.clone();
+            f.update(s, growing);
+            f
+        };
+        let show = |f: &Formatter, s: &str, upto| -> Vec<String> {
+            let shown = f.rows.iter().filter(|r| r.at < upto);
+            shown.map(|r| r.line(s, upto, Style::new(), 0).to_string().trim_end().to_string()).collect()
+        };
+        let one = "edit {\"i\": \"Shorter\", \"input\": \"[src/a.py#A1B2]\\nPUT 2.=2:\\n+    msg = \\\"Hi, \\\" + name\"}";
+        let want = [
+            "edit",
+            "  i: Shorter",
+            "  src/a.py  +1  -1",
+            "     1│def greet(name):",
+            "    -2│····msg = \"Hello, \" + name",
+            "    +2│····msg = \"Hi, \" + name",
+            "     3│    print(msg)",
+            "     4│",
+        ];
+        assert_eq!(show(&get(one, false), one, usize::MAX), want);
+        let f = get(one, false);
+        let l = f.rows[4].line(one, usize::MAX, Style::new(), 0);
+        let turned: Vec<&str> = l.spans.iter().filter(|s| s.style.add_modifier.contains(Modifier::REVERSED)).map(|s| s.content.as_ref()).collect();
+        assert_eq!(turned, ["Hello"]);
+        assert_eq!(code_blocks(one, Mode::Call).iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["    msg = \"Hi, \" + name"]);
+        // two texts, in JSON and in XML
+        let two = "edit {\"path\": \"src/a.py\", \"old_string\": \"    print(msg)\", \"new_string\": \"    print(msg)\\n    return msg\"}";
+        let xml = "<function=edit><parameter=path>src/a.py</parameter><parameter=old_string>    print(msg)</parameter><parameter=new_string>    print(msg)\n    return msg</parameter></function>";
+        for s in [two, xml] {
+            let want = [
+                "edit",
+                "  path: src/a.py",
+                "     1│def greet(name):",
+                "     2│    msg = \"Hello, \" + name",
+                "     3│    print(msg)",
+                "    +4│····return msg",
+                "     5│",
+            ];
+            assert_eq!(show(&get(s, false), s, usize::MAX), want, "{s}");
+        }
+        // several in one call
+        let list = "edit {\"path\":\"x\",\"edits\":[{\"oldText\":\"a\",\"newText\":\"b\"},{\"oldText\":\"c\",\"newText\":\"\"}]}";
+        assert_eq!(
+            show(&get(list, false), list, usize::MAX),
+            ["edit", "  path: x", "  edits:", "    -", "         -│a", "         +│b", "    -", "         -│c"]
+        );
+        // as it comes in, and as the cursor runs through it
+        for s in [one, two, xml, list] {
+            for n in (0..=s.len()).filter(|&n| s.is_char_boundary(n)) {
+                let f = get(&s[..n], n < s.len());
+                assert!(f.rows.windows(2).all(|r| r[0].at <= r[1].at), "{}", &s[..n]);
+                show(&f, &s[..n], n / 2);
+            }
+            let f = get(s, false);
+            let mut before = 0;
+            for n in 0..=s.len() {
+                let now = show(&f, s, n).len();
+                assert!(now >= before);
+                before = now;
+            }
         }
     }
 

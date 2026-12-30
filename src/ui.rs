@@ -1,11 +1,14 @@
 //! The screen: a pure function of the last copy of the data and the view state.
 
 use crate::Shared;
+use crate::advice::{self, Facts, Level, Tip};
 use crate::gpu::Gpu;
-use crate::history::Group;
+use crate::history::{Group, Setup};
 use crate::live::{Feed, Move, Take, sign_at};
 use crate::logs::{Line as LogLine, Req, Totals};
+use crate::runs::{self, Book, Places};
 use crate::server::{self, Health, Info, Slot};
+use crate::starts::{self, Report, Start};
 use crate::system::{Proc, Sys};
 use crate::tap::{End, Kind, Note, Talk};
 use crate::watch::{self, Look, Notice, Watch};
@@ -24,10 +27,12 @@ pub const DIM: Color = Color::DarkGray;
 pub const OK: Color = Color::Green;
 pub const WARN: Color = Color::Yellow;
 pub const BAD: Color = Color::Red;
-const TABS: [&str; 7] = ["Overview", "Requests", "Log", "Config", "Live", "Context", "History"];
+const TABS: [&str; 8] = ["Overview", "Requests", "Log", "Config", "Live", "Context", "History", "Runs"];
+const CONFIG: usize = 3;
 const LIVE: usize = 4;
 const CONTEXT: usize = 5;
 const PAST: usize = 6;
+const RUNS: usize = 7;
 /// how long a short message stays
 const FLASH: Duration = Duration::from_secs(4);
 /// a server that is gone for this many seconds is not just starting again
@@ -58,6 +63,7 @@ struct ServerView {
     prompt_hist: VecDeque<f32>,
     note: Note,
     talks: Vec<Arc<Talk>>,
+    offloaded: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -72,6 +78,16 @@ struct View {
     past: Vec<Group>,
     place: String,
     past_note: Option<String>,
+    /// how often servers start
+    starts: Option<Report>,
+}
+
+/// The starts in the journal, read in the background.
+#[derive(Default)]
+struct Journal {
+    list: Vec<Start>,
+    read: Option<Instant>,
+    busy: bool,
 }
 
 /// A scroll bar as it is on the screen: rows `from..from + vis` of `rows` are shown.
@@ -111,6 +127,8 @@ enum Click {
     Key(KeyCode),
     /// a row of a list in which one is chosen
     Row(usize),
+    /// a request of the chosen run
+    Step(u64),
 }
 
 /// rows for one step of the wheel, and columns to the side
@@ -121,10 +139,20 @@ pub struct App {
     view: View,
     selected: Option<String>,
     tab: usize,
-    /// on the last two tabs this is the chosen row
-    scroll: [usize; 7],
+    /// on the last tabs, from Context on, this is the chosen row
+    scroll: [usize; 8],
     /// the request that is chosen on the Context tab, None for the newest one
     chosen: Option<u64>,
+    /// the requests on each address, put together to runs; the chosen run and request, None for the newest
+    books: HashMap<String, Book>,
+    run: Option<u64>,
+    step: Option<u64>,
+    places: Places,
+    /// this machine is looked at, not only servers given by URL
+    pub local: bool,
+    journal: Arc<Mutex<Journal>>,
+    /// starts of servers that do not write to the journal
+    seen: HashMap<String, Vec<Start>>,
     /// a short message, and whether it is good news
     flash: Option<(String, bool, Instant)>,
     watch: Watch,
@@ -179,8 +207,15 @@ impl App {
             view: View::default(),
             selected: None,
             tab,
-            scroll: [0; 7],
+            scroll: [0; 8],
             chosen: None,
+            books: HashMap::new(),
+            run: None,
+            step: None,
+            places: Places::default(),
+            local: false,
+            journal: Arc::default(),
+            seen: HashMap::new(),
             flash: None,
             watch: Watch::new(notify.is_some(), notify.unwrap_or(60.0), crate::now()),
             loops: HashMap::new(),
@@ -288,13 +323,27 @@ impl App {
         }
         let servers = sh.servers.clone();
         let (gpus, gpu_error, gpu_hist, sys) = (sh.gpus.clone(), sh.gpu_error.clone(), sh.gpu_hist.clone(), sh.sys.clone());
-        let past = if self.tab == PAST { sh.history.groups() } else { std::mem::take(&mut self.view.past) };
+        let past = if self.tab == PAST || self.tab == CONFIG { sh.history.groups() } else { std::mem::take(&mut self.view.past) };
         let (place, past_note) = (sh.history.place(), sh.history.note.clone());
         drop(sh);
+        let now = crate::now();
         let views = servers
             .iter()
             .map(|s| {
                 let l = s.live.lock().unwrap();
+                let book = self.books.entry(book_of(&s.info)).or_default();
+                let reqs: Vec<&Req> = l.log.done.iter().chain(l.log.active.values()).collect();
+                let t = s.tap.lock().unwrap();
+                book.update(&s.info.key, t.talks.iter(), &reqs, t.note == Note::On, now);
+                drop(t);
+                if l.health == Health::Stopped {
+                    book.stopped(now);
+                }
+                if !l.log_source.starts_with("journal") && !l.log.starts.starts.is_empty() {
+                    let pid = s.info.pid.unwrap_or(0);
+                    let own = l.log.starts.starts.iter().map(|x| Start { pid, ..x.clone() }).collect();
+                    self.seen.insert(s.info.key.clone(), own);
+                }
                 ServerView {
                     info: s.info.clone(),
                     health: l.health.clone(),
@@ -317,12 +366,60 @@ impl App {
                     prompt_hist: l.prompt_hist.clone(),
                     note: Note::default(),
                     talks: vec![],
+                    offloaded: l.log.offloaded,
                 }
             })
             .collect();
-        self.view = View { servers: views, gpus, gpu_error, gpu_hist, sys, now: crate::now(), past, place, past_note };
+        let starts = self.starts(now);
+        self.view = View { servers: views, gpus, gpu_error, gpu_hist, sys, now, past, place, past_note, starts };
         if self.index().is_none() {
             self.selected = self.view.servers.first().map(|s| s.info.key.clone());
+        }
+    }
+
+    /// Reads the journal once, and again while the numbers are on the screen.
+    fn starts(&self, now: f64) -> Option<Report> {
+        let mut j = self.journal.lock().unwrap();
+        let old = j.read.is_none_or(|t| [PAST, CONFIG].contains(&self.tab) && t.elapsed() > Duration::from_secs(60));
+        if self.local && old && !j.busy {
+            j.busy = true;
+            let j = self.journal.clone();
+            std::thread::spawn(move || {
+                let r = starts::read();
+                let mut j = j.lock().unwrap();
+                (j.busy, j.read) = (false, Some(Instant::now()));
+                j.list = r.unwrap_or_default();
+            });
+        }
+        starts::report(&starts::merge(&j.list, self.seen.values().flatten()), now)
+    }
+
+    fn book(&self) -> Option<&Book> {
+        self.books.get(&book_of(&self.view.servers[self.index()?].info))
+    }
+
+    /// Another request of the chosen run, `n` further.
+    fn go_step(&mut self, n: isize) {
+        let Some(runs) = self.book().map(Book::runs) else { return };
+        let Some(r) = runs.get(self.scroll[RUNS]) else { return };
+        let i = runs::chosen_step(r, self.step).0.saturating_add_signed(n).min(r.steps.len() - 1);
+        // a run that goes on is followed at its end
+        let step = (i + 1 < r.steps.len() || !r.running()).then(|| r.steps[i].id);
+        self.step = step;
+    }
+
+    /// The chosen request with its text.
+    fn show_step(&mut self) {
+        let talk = self.book().and_then(|b| {
+            let runs = b.runs();
+            runs::chosen_step(runs.get(self.scroll[RUNS])?, self.step).1.talk
+        });
+        match talk {
+            Some(id) if self.index().is_some_and(|i| self.view.servers[i].talks.iter().any(|t| t.id == id)) => {
+                self.tab = LIVE;
+                self.feed.show(id);
+            }
+            _ => self.say(Err("The text of this request is not there (any more)".into())),
         }
     }
 
@@ -332,7 +429,7 @@ impl App {
 
     /// Only the text of the selected server, and only while it is on the screen: this runs often.
     pub fn update_live(&mut self, shared: &Mutex<Shared>) {
-        let shown = [LIVE, CONTEXT].contains(&self.tab) && !self.paused;
+        let shown = [LIVE, CONTEXT, RUNS].contains(&self.tab) && !self.paused;
         let Some(i) = self.index().filter(|_| shown) else { return };
         let servers = shared.lock().unwrap().servers.clone();
         if let Some(s) = servers.iter().find(|s| Some(&s.info.key) == self.selected.as_ref()) {
@@ -346,6 +443,9 @@ impl App {
             self.feed.loops = self.loops.iter().filter(|l| l.0.0 == *key).map(|l| (l.0.1, l.1.clone())).collect();
             if self.tab == LIVE {
                 self.feed.advance(&v.talks, read_part(v), Instant::now());
+            } else if self.tab == RUNS {
+                let n = self.run.and_then(|id| self.book()?.runs().iter().position(|r| r.id == id));
+                self.scroll[RUNS] = n.unwrap_or(0);
             } else if let Some(n) = self.chosen.and_then(|id| v.talks.iter().rev().position(|t| t.id == id)) {
                 // new requests come before it
                 self.scroll[CONTEXT] = n;
@@ -408,6 +508,7 @@ impl App {
             (_, KeyCode::Char('c')) if self.tab == LIVE => self.copy(Take::Code),
             (_, KeyCode::Char('y')) if self.tab == LIVE => self.copy(Take::Part),
             (_, KeyCode::Char('S')) if self.tab == LIVE || self.tab == CONTEXT => self.save(),
+            (_, KeyCode::Enter) if self.tab == RUNS => self.show_step(),
             _ if self.tab == LIVE && self.feed.key(k.code) => {}
             (_, code) => return self.command(code, shared),
         }
@@ -470,6 +571,9 @@ impl App {
             MouseEventKind::Up(_) => (self.dragging, self.pulled) = (false, None),
             // the help lies on top of what would move
             _ if self.help => {}
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if self.tab == RUNS && self.places.lower.contains((m.column, m.row).into()) => {
+                self.go_step(if m.kind == MouseEventKind::ScrollUp { -1 } else { 1 })
+            }
             MouseEventKind::ScrollUp => self.go(if sideways { Move::Side(-SIDE) } else { Move::Line(-step) }),
             MouseEventKind::ScrollDown => self.go(if sideways { Move::Side(SIDE) } else { Move::Line(step) }),
             MouseEventKind::ScrollLeft => self.go(Move::Side(-SIDE)),
@@ -499,6 +603,9 @@ impl App {
             match c {
                 Click::Tab(t) => self.tab = t,
                 Click::Row(n) => self.choose(n),
+                // the second click opens it
+                Click::Step(id) if self.step == Some(id) => self.show_step(),
+                Click::Step(id) => self.step = Some(id),
                 Click::Key(k) => return self.key(k.into(), shared),
             }
         } else {
@@ -538,6 +645,9 @@ impl App {
             self.side = self.side.min(self.side_most).saturating_add_signed(n).min(self.side_most);
             return;
         }
+        if let (Move::Part(n), RUNS) = (m, self.tab) {
+            return self.go_step(n);
+        }
         let page = self.page as isize;
         let tab = self.tab;
         let s = &mut self.scroll[self.tab];
@@ -556,9 +666,20 @@ impl App {
 
     /// Row `n` of the list on this tab.
     fn choose(&mut self, n: usize) {
-        let rows = if self.tab == PAST { self.view.past.len() } else { self.talks().len() };
+        let runs: Vec<u64> = if self.tab == RUNS { self.book().map_or(vec![], |b| b.runs().iter().map(|r| r.id).collect()) } else { vec![] };
+        let rows = match self.tab {
+            PAST => self.view.past.len(),
+            RUNS => runs.len(),
+            _ => self.talks().len(),
+        };
         let n = n.min(rows.saturating_sub(1));
         self.scroll[self.tab] = n;
+        if self.tab == RUNS {
+            let run = runs.get(n).copied().filter(|_| n > 0);
+            if run != self.run {
+                (self.run, self.step) = (run, None);
+            }
+        }
         if self.tab == CONTEXT {
             self.chosen = self.talks().iter().rev().nth(n).filter(|_| n > 0).map(|t| t.id);
         }
@@ -573,7 +694,7 @@ impl App {
                 self.problems_only = false;
             }
             KeyCode::Char('?') => self.help = true,
-            KeyCode::Char(c @ '1'..='7') => self.tab = c as usize - '1' as usize,
+            KeyCode::Char(c @ '1'..='8') => self.tab = c as usize - '1' as usize,
             KeyCode::Tab => self.tab = (self.tab + 1) % TABS.len(),
             KeyCode::BackTab => self.tab = (self.tab + TABS.len() - 1) % TABS.len(),
             KeyCode::Char(' ' | 'p') => self.paused = !self.paused,
@@ -607,8 +728,8 @@ impl App {
                     let j = if right { (i + 1) % n } else { (i + n - 1) % n };
                     self.selected = Some(self.view.servers[j].info.key.clone());
                     let past = self.scroll[PAST];
-                    self.scroll = [0; 7];
-                    (self.scroll[PAST], self.chosen) = (past, None);
+                    self.scroll = [0; 8];
+                    (self.scroll[PAST], self.chosen, self.run, self.step) = (past, None, None, None);
                     self.feed = Feed::default();
                 }
             }
@@ -703,7 +824,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         _ if app.tab == PAST => {
             app.scroll[PAST] = app.scroll[PAST].min(app.view.past.len().saturating_sub(1));
             let v = &app.view;
-            let (bar, rows, from) = crate::past::draw(f, body, &v.past, app.scroll[PAST], &v.place, v.now);
+            let (bar, rows, from) = crate::past::draw(f, body, &v.past, app.scroll[PAST], &v.place, v.starts.as_ref(), v.now);
             (app.bar, app.page) = (bar, rows.height as usize);
             rows_to_click(&mut app.clicks, rows, from);
         }
@@ -717,7 +838,19 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             0 => draw_overview(f, body, app, i),
             1 => draw_requests(f, body, app, i),
             2 => draw_log(f, body, app, i),
-            3 => draw_config(f, body, app, i),
+            CONFIG => draw_config(f, body, app, i),
+            RUNS => {
+                let book = app.books.get(&book_of(&app.view.servers[i].info));
+                app.scroll[RUNS] = app.scroll[RUNS].min(book.map_or(0, |b| b.runs().len()).saturating_sub(1));
+                let listens = app.view.servers[i].note == Note::On;
+                app.places = runs::draw(f, body, book, app.scroll[RUNS], app.step, listens, app.view.now);
+                app.bar = app.places.bar;
+                let (rows, from) = app.places.runs;
+                app.page = rows.height as usize;
+                let n = book.map_or(0, |b| b.runs().len()).saturating_sub(from);
+                rows_to_click(&mut app.clicks, Rect { height: rows.height.min(n as u16), ..rows }, from);
+                app.clicks.extend(app.places.steps.iter().map(|s| (s.0, Click::Step(s.1))));
+            }
             CONTEXT if app.view.servers[i].talks.iter().any(|t| t.prompt.is_some()) => {
                 let s = &app.view.servers[i];
                 app.scroll[CONTEXT] = app.scroll[CONTEXT].min(s.talks.len() - 1);
@@ -746,6 +879,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
+/// Servers that start again on the same address share a book.
+fn book_of(i: &Info) -> String {
+    i.base.clone().unwrap_or(i.key.clone())
+}
+
 fn rows_to_click(clicks: &mut Vec<(Rect, Click)>, rows: Rect, from: usize) {
     clicks.extend((0..rows.height).map(|y| (Rect::new(rows.x, rows.y + y, rows.width.saturating_sub(1), 1), Click::Row(from + y as usize))));
 }
@@ -771,7 +909,7 @@ pub fn model_name(info: &Info, props: &Value) -> String {
 }
 
 /// "/a/Model-Q4-00001-of-00002.gguf" -> "Model-Q4"
-fn short_model(n: &str) -> String {
+pub fn short_model(n: &str) -> String {
     let n = if n.ends_with(".gguf") { n.rsplit('/').next().unwrap_or(n).trim_end_matches(".gguf") } else { n };
     match n.rfind("-of-") {
         Some(i) if i > 6 && n.is_char_boundary(i - 6) && n[i + 4..].chars().all(|c| c.is_ascii_digit()) => n[..i - 6].to_string(),
@@ -786,7 +924,7 @@ fn draw_head(f: &mut Frame, a: Rect, app: &mut App, idx: Option<usize>) {
         // all of them, or on a narrow screen the name of the open one only
         let t = match a.width {
             96.. => format!(" {} {t} ", i + 1),
-            78.. => format!(" {}{t} ", i + 1),
+            82.. => format!(" {}{t} ", i + 1),
             _ if i == app.tab => format!(" {t} "),
             _ => format!(" {} ", i + 1),
         };
@@ -860,9 +998,11 @@ fn draw_foot(f: &mut Frame, a: Rect, app: &mut App) {
         for (k, t) in [
             ("q", "quit"),
             ("?", "help"),
-            ("1-7", "tab"),
+            ("1-8", "tab"),
             ("hl", "server"),
             ("jk", if app.tab >= CONTEXT { "choose" } else { "scroll" }),
+            ("{}", "request"),
+            ("Enter", "show its text"),
             ("space", "pause"),
             ("z", "zoom"),
             ("/", if app.tab == LIVE { "search" } else { "search log" }),
@@ -881,6 +1021,7 @@ fn draw_foot(f: &mut Frame, a: Rect, app: &mut App) {
             let nothing = match k {
                 "f" | "i" | "o" | "w" | "c" | "y" => !live,
                 "S" => !live && app.tab != CONTEXT,
+                "{}" | "Enter" => app.tab != RUNS,
                 "z" | "e" => live || app.tab >= CONTEXT,
                 "/" => app.tab >= CONTEXT,
                 "jk" => live,
@@ -892,7 +1033,8 @@ fn draw_foot(f: &mut Frame, a: Rect, app: &mut App) {
             }
             let key = match k {
                 "space" => Some(KeyCode::Char(' ')),
-                "jk" | "1-7" => None,
+                "Enter" => Some(KeyCode::Enter),
+                "jk" | "1-8" | "{}" => None,
                 "hl" => Some(KeyCode::Right),
                 k => k.chars().next().map(KeyCode::Char),
             };
@@ -911,13 +1053,14 @@ fn draw_foot(f: &mut Frame, a: Rect, app: &mut App) {
 
 fn draw_help(f: &mut Frame, area: Rect) {
     let rows = [
-        ("1-7, Tab, gt gT", "switch the tab"),
+        ("1-8, Tab, gt gT", "switch the tab"),
         ("h l, ← →", "switch the server"),
         ("j k, ↑ ↓, ^e ^y", "scroll by a line"),
         ("^d ^u", "scroll by half a page"),
         ("^f ^b, PgDn PgUp", "scroll by a page"),
         ("gg G, Home End", "first, last (live: G follows again)"),
         ("{ }", "live: message, thinking, answer before, after"),
+        ("{ }, Enter", "runs: request before, after; show its text"),
         ("[[ ]]", "live: request before, after"),
         ("H L, 0 $", "live, log: sideways, to the start, to the end"),
         ("/ n N", "live: search, next and previous match"),
@@ -1421,7 +1564,60 @@ fn draw_log(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
 
 // ---------------------------------------------------------------- config
 
+fn tips(app: &App, i: usize) -> Vec<Tip> {
+    let s = &app.view.servers[i];
+    let setup = Setup::of(&s.info, &s.props, model_name(&s.info, &s.props));
+    let slot = s.slots.first().map(|x| x.n_ctx).filter(|&n| n > 0);
+    // an alias can stand for several files
+    let file = |s: &Setup| s.flags.first().filter(|f| f.ends_with(".gguf")).cloned();
+    let free = app.view.gpus.iter().filter(|g| g.mem_total > 0).map(|g| g.mem_total.saturating_sub(g.mem_used)).max();
+    advice::advice(&Facts {
+        args: &s.info.args,
+        env: &s.info.env,
+        n_ctx: slot.or(s.props["default_generation_settings"]["n_ctx"].as_u64()).unwrap_or(0),
+        slots: s.props["total_slots"].as_u64().unwrap_or(s.slots.len() as u64),
+        here: app.view.past.iter().find(|g| g.setup == setup),
+        others: app.view.past.iter().filter(|g| g.setup != setup && g.setup.model == setup.model && file(&g.setup) == file(&setup)).collect(),
+        done: s.done.iter().collect(),
+        offloaded: s.offloaded,
+        // while it loads the memory is not in use yet
+        vram_free: free.filter(|_| s.info.pid.is_some() && s.health == Health::Ok),
+        swap: s.proc.as_ref().map_or(0, |p| p.swap),
+        waits: app.books.get(&book_of(&s.info)).map_or((0, 0.0), |b| b.waits(app.view.now)),
+        starts: app.view.starts.as_ref().filter(|_| s.info.pid.is_some()),
+        file: server::arg(&s.info.args, &["-m", "--model"]).map_or(String::new(), starts::name),
+        no_log: s.info.pid.is_some() && s.log_source.starts_with("none"),
+    })
+}
+
+/// What to change, and in one line what fits.
+fn draw_tips(f: &mut Frame, a: Rect, tips: &[Tip], hidden: usize) {
+    let mut l: Vec<Line> = vec![];
+    for t in tips.iter().filter(|t| t.level != Level::Good) {
+        let c = if t.level == Level::Bad { BAD } else { WARN };
+        l.push(Line::from(vec![if t.level == Level::Bad { " ▲ " } else { " ➜ " }.fg(c).bold(), t.text.clone().bold(), format!("  {}", t.why).fg(DIM)]));
+    }
+    for t in tips.iter().filter(|t| t.level == Level::Good) {
+        l.push(Line::from(vec![" ✔ ".fg(OK).bold(), format!("{:<8}", t.text).into(), format!(" {}", t.why).fg(DIM)]));
+    }
+    if l.is_empty() {
+        l.push(" Not enough requests yet to say something about the settings".fg(DIM).into());
+    }
+    let mut t = vec!["Advice".bold(), "  from what was measured here".fg(DIM)];
+    if hidden > 0 {
+        t.push(format!("  {hidden} more in a larger window").fg(WARN));
+    }
+    f.render_widget(Paragraph::new(l).block(panel(t)), a);
+}
+
 fn draw_config(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
+    let t = tips(app, i);
+    let want = t.len().max(1) as u16 + 2;
+    let h = if a.height >= 12 { want.min(a.height / 2) } else { 0 };
+    let [top, a] = Layout::vertical([Constraint::Length(h), Constraint::Min(0)]).areas(a);
+    if h > 0 {
+        draw_tips(f, top, &t, (want - h) as usize);
+    }
     let s = &app.view.servers[i];
     let head = |t: &str| Line::from(format!(" {t}").bold());
     let two = a.width >= 120 && !s.info.args.is_empty();
@@ -1678,6 +1874,7 @@ mod tests {
             prompt_hist: VecDeque::new(),
             note: Note::On,
             talks: vec![],
+            offloaded: None,
         };
         let mut a = App::new(0, 1.0, None);
         a.view = View {
@@ -1716,6 +1913,11 @@ mod tests {
             );
         }
         (a.view.past, a.view.place) = (h.groups(), h.place());
+        let mut book = Book::default();
+        book.update("k", a.view.servers[0].talks.iter(), &[], true, a.view.now);
+        a.books.insert(book_of(&a.view.servers[0].info), book);
+        let start = |at: f64, idle| Start { pid: 1, model: "M-Q4".into(), at, ready: Some(at + 20.0), last: Some(at + 50.0), stop: Some(at + 50.0 + idle) };
+        a.view.starts = starts::report(&[0.0, 1000.0, 2000.0, 3000.0, 4000.0].map(|t| start(t, 300.0)), 4800.0);
         a
     }
 
@@ -1757,7 +1959,7 @@ mod tests {
         let mut a = full_app();
         press(&mut a, "7");
         let t = to_text(&mut a, 140, 30);
-        for x in ["50.0 t/s (+100%)", "+ -ngl 99", "- -ngl 80", "with other settings", "not saved to a file"] {
+        for x in ["50.0 t/s (+100%)", "+ -ngl 99", "- -ngl 80", "compared with", "not saved to a file"] {
             assert!(t.contains(x), "{x} is missing:\n{t}");
         }
         press(&mut a, "G");
@@ -1765,6 +1967,56 @@ mod tests {
         // also without any server
         a.view.servers.clear();
         assert!(to_text(&mut a, 140, 30).contains("25.0 t/s"));
+    }
+
+    #[test]
+    fn the_runs_tab() {
+        let mut a = full_app();
+        press(&mut a, "8");
+        let t = to_text(&mut a, 140, 40);
+        for x in ["where the time went", " see ", "omp/1", "Timeline", "request 1", "1000 from the cache", "answer"] {
+            assert!(t.contains(x), "{x} is missing:\n{t}");
+        }
+        press(&mut a, "j");
+        assert_eq!(a.scroll[RUNS], 1);
+        assert!(a.run.is_some());
+        press(&mut a, "}}{");
+        press(&mut a, "\n");
+        assert_eq!(a.tab, LIVE);
+        press(&mut a, "8gg");
+        assert_eq!((a.scroll[RUNS], a.run), (0, None));
+        // by the mouse: a run, then its request, twice to open it
+        let t = to_text(&mut a, 140, 40);
+        let y = t.lines().position(|l| l.contains("answer ")).unwrap() as u16;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, 6);
+        assert_eq!(a.scroll[RUNS], 1);
+        to_text(&mut a, 140, 40);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, y);
+        assert!(a.step.is_some() && a.tab == RUNS);
+        to_text(&mut a, 140, 40);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, y);
+        assert_eq!(a.tab, LIVE);
+        press(&mut a, "8");
+        a.view.servers[0].talks.clear();
+        press(&mut a, "\n");
+        assert!(a.tab == RUNS && to_text(&mut a, 140, 40).contains("not there"));
+        a.books.clear();
+        assert!(to_text(&mut a, 140, 40).contains("No request yet"));
+    }
+
+    #[test]
+    fn advice_and_starts() {
+        let mut a = full_app();
+        press(&mut a, "4");
+        assert!(to_text(&mut a, 140, 40).contains("Let it stay for 30m without work instead of 5m00s"));
+        a.view.starts = None;
+        assert!(to_text(&mut a, 140, 40).contains("Not enough requests yet"));
+        let mut a = full_app();
+        press(&mut a, "7");
+        for w in [140, 90] {
+            let t = to_text(&mut a, w, 40);
+            assert!(t.contains("5 starts") && t.contains("20s each"), "{t}");
+        }
     }
 
     #[test]
@@ -1784,7 +2036,7 @@ mod tests {
 
     #[test]
     fn the_head_fits() {
-        for (w, last) in [(120, " 7 History "), (80, " 7History "), (60, " 7 ")] {
+        for (w, last) in [(120, " 8 Runs "), (84, " 8Runs "), (60, " 8 ")] {
             let t = to_text(&mut full_app(), w, 30);
             assert!(t.lines().next().unwrap().contains(last.trim_end()), "{t}");
         }
@@ -1797,7 +2049,7 @@ mod tests {
                 for h in [1, 2, 4, 8, 15, 24, 50] {
                     let mut a = full_app();
                     a.tab = tab;
-                    a.scroll = [usize::MAX / 2; 7];
+                    a.scroll = [usize::MAX / 2; 8];
                     to_text(&mut a, w, h);
                     a.help = true;
                     a.view.servers.clear();
@@ -1880,7 +2132,7 @@ mod tests {
         press(&mut a, "gt");
         assert_eq!(a.tab, 1);
         press(&mut a, "gTgT");
-        assert_eq!(a.tab, 6);
+        assert_eq!(a.tab, 7);
         press(&mut a, "3");
         (a.page, a.scroll[2]) = (20, 0);
         for (keys, at) in [

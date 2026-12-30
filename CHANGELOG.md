@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0 - 2026-12-30
+
+- New Runs tab: the requests of one task together, with a timeline of when each of them waited, read, thought, wrote and called tools,
+  and which other request it waited for. `Enter` shows its text on the Live tab.
+- Live tab: edits are shown as a diff while the model writes them.
+- Config tab: advice on settings that do not fit what the server is used for, with the numbers behind it.
+- History tab: how often servers start, how long the loading takes, and what a longer idle time would save.
+
 ## 0.4.0 - 2026-12-30
 
 - New Context tab: what fills the context, what came from the cache, and at which place a prompt changed so that it had to be read again.

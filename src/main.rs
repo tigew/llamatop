@@ -4,9 +4,11 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("llamatop reads /proc and /sys, so it only works on Linux");
 
+mod advice;
 mod cache;
 mod code;
 mod context;
+mod edits;
 mod format;
 mod gpu;
 mod guess;
@@ -18,9 +20,11 @@ mod logs;
 mod packet;
 mod past;
 mod pics;
+mod runs;
 mod save;
 mod server;
 mod sharp;
+mod starts;
 mod system;
 mod tap;
 mod template;
@@ -52,7 +56,7 @@ Options:
   -k, --api-key KEY        key for servers that want one (or set LLAMA_API_KEY)
       --only-urls          do not look for local servers
       --snapshot [WxH]     print one picture of the screen as text and exit (default 140x45)
-      --tab N              tab to start on, 1 to 7
+      --tab N              tab to start on, 1 to 8
       --no-live            do not read the text that goes through the servers (the Live tab)
       --notify-after SECS  tell the desktop when an answer took this long (default 60)
       --no-notify          no notifications: answers, a server that is gone, full memory, loops (or press a)
@@ -113,8 +117,8 @@ fn parse_opts(args: impl Iterator<Item = String>) -> Result<Option<Opts>, String
             },
             "--no-live" => o.no_live = true,
             "--tab" => match val("--tab")?.parse() {
-                Ok(n @ 1..=7) => o.tab = n - 1,
-                _ => return Err("--tab must be 1 to 7".into()),
+                Ok(n @ 1..=8) => o.tab = n - 1,
+                _ => return Err("--tab must be 1 to 8".into()),
             },
             "--snapshot" => {
                 let size = it.peek().and_then(|s| s.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
@@ -231,9 +235,13 @@ fn main() -> io::Result<()> {
     }
     let mut app = ui::App::new(o.tab, o.interval, (!o.no_notify).then_some(o.notify_after));
     app.mouse = !o.no_mouse;
+    app.local = !o.only_urls;
     let r = match o.snapshot {
         Some((w, h)) => {
             thread::sleep(Duration::from_secs(4).max(interval * 3));
+            app.update(&shared);
+            // the journal is read in the background
+            thread::sleep(Duration::from_millis(1500));
             app.update(&shared);
             app.update_live(&shared);
             match io::stdout().write_all(ui::to_text(&mut app, w, h).as_bytes()) {

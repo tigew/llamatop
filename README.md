@@ -16,8 +16,8 @@ Linux only. GPU numbers need an NVIDIA card; everything else works without one.
 **Ready-made binary** for x86_64 (glibc 2.28 or newer, such as Debian 10 or Ubuntu 20.04):
 
 ```sh
-curl -L https://github.com/tigew/llamatop/releases/download/v0.4.0/llamatop-v0.4.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
-install -Dm755 -t ~/.local/bin llamatop-v0.4.0-*/llamatop llamatop-v0.4.0-*/llamatop-tap
+curl -L https://github.com/tigew/llamatop/releases/download/v0.5.0/llamatop-v0.5.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
+install -Dm755 -t ~/.local/bin llamatop-v0.5.0-*/llamatop llamatop-v0.5.0-*/llamatop-tap
 ```
 
 **From source**, with Rust 1.89 or newer and a C compiler:
@@ -41,20 +41,22 @@ llamatop --help                   # all options
 | 1 Overview | generation and prompt speed over time, GPU, VRAM, PCIe, CPU, RAM, slots, last requests, problems |
 | 2 Requests | every request in the log, with totals |
 | 3 Log | the live server log, `e` for problems only, `/` to search |
-| 4 Config | flags, environment, sampling defaults (API keys and tokens are hidden) |
+| 4 Config | advice on the settings, flags, environment, sampling defaults (API keys and tokens are hidden) |
 | 5 Live | the prompt, the thinking and the answer as text, while they happen |
 | 6 Context | what fills the context: system prompt, tools, messages, tool results; what came from the cache, and why not more |
-| 7 History | the speed of each model with each of its settings, also from earlier days |
+| 7 History | the speed of each model with each of its settings, also from earlier days; how often servers start and what that costs |
+| 8 Runs | all requests of one task together, and when each of them waited, read, thought and wrote |
 
 | Key | |
 |---|---|
-| `1`-`7`, `Tab`, `gt` `gT` | switch the tab |
+| `1`-`8`, `Tab`, `gt` `gT` | switch the tab |
 | `h` `l`, `←` `→` | switch the server |
 | `j` `k`, `↑` `↓`, `Ctrl-e` `Ctrl-y` | scroll by a line |
 | `Ctrl-d` `Ctrl-u` | scroll by half a page |
 | `Ctrl-f` `Ctrl-b`, `PgDn` `PgUp` | scroll by a page |
 | `gg` `G`, `Home` `End` | go to the first or last line (on the Live tab `G` follows the text again) |
-| `{` `}` | Live tab: the message, thinking or answer before or after |
+| `{` `}` | Live tab: the message, thinking or answer before or after; Runs tab: the request before or after |
+| `Enter` | Runs tab: show the text of the request on the Live tab |
 | `[[` `]]` | Live tab: the request before or after |
 | `/`, then `n` `N` | Live tab: search, next and previous match; elsewhere: show only the log lines with this text |
 | `Esc` | end the search |
@@ -81,7 +83,7 @@ requests and the keys in the last line can be clicked. On the Live tab the right
 
 ## The Live tab
 
-![The Live tab: the thinking and the answer of a model, with a formula, code and a table](docs/live.png)
+![The Live tab: an edit of a file as a diff, while the model writes it](docs/live.png)
 
 The text comes from the network traffic between the server and the programs that use it. The server does not notice, which is
 the point: `LLAMA_SERVER_SLOTS_DEBUG` would give the text too, but the server has to prepare it between two tokens.
@@ -108,6 +110,9 @@ the packets of that server's own address, and gives up the permission once its s
   come with llama.cpp. An unknown `<|mark|>` stays in the text, in grey.
 - Markdown is formatted: headings, lists, tables, quotes and links, code in colour for the common languages, LaTeX math as Unicode
   (`x²`, `∑ᵢ₌₁ⁿ`). Tool calls are laid out as fields, with the code in them in colour. `f` shows the text without this.
+- Edits are shown as a diff while the model writes them: old lines in red, new ones in green, with line numbers and the changed words
+  marked. It knows the patches of oh-my-pi and Codex, unified diffs, and calls with an old and a new text. The old lines come from what
+  the model was shown of the file, so they are missing if it never read that part.
 - Pictures are shown: those sent to the model, and those a text links to by a full path. They are sharp in terminals with the kitty
   graphics protocol (Konsole, kitty, Ghostty) and made of coloured blocks elsewhere, also in tmux. Pictures on the web are only loaded
   after you press `i`, because an address written by a model can carry data out.
@@ -132,6 +137,27 @@ It needs the same helper as the Live tab.
 ![The History tab: one model with three settings, and what differs between them](docs/history.png)
 
 One row for each model with each set of flags, and below it which flags differ and what that did to the speed.
+
+The Starts panel counts how often servers loaded their model in the last 14 days and how long that took. If a model is always stopped
+after the same time without work, it also tells how many starts a longer time would have saved. Earlier starts are read from the systemd
+journal; of a server with another log only those are known that happen while llamatop runs.
+
+## The Runs tab
+
+![The Runs tab: three tasks of two programs, and the timeline of one of them](docs/runs.png)
+
+An agent sends many requests for one task. This tab puts them together, from the message of the user to the final answer, with the time,
+the tokens and the tools they used. Below is a timeline of the chosen run: one bar for each request, split into waiting for a slot,
+reading, thinking, writing and calling tools, with a row for what the server did for others at that time. For a request that had to
+wait it names the one that had the slot.
+
+It needs the same helper as the Live tab. Without it requests are put together by the pauses between them, and have no names.
+
+## Advice
+
+The top of the Config tab compares the settings with the use of the server: context size and the largest request, slots and how many
+worked at once, accepted drafts, the cache, free VRAM, other settings that were faster, cold starts. Each line names the numbers it
+rests on. A `➜` is worth a try, not a promise. It needs 20 requests with the same settings.
 
 ## Notifications
 

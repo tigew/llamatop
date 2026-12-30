@@ -3,6 +3,7 @@
 //! Nothing on it is ever replaced. A cursor runs along the text and shows it bit by bit, so that a
 //! block that arrives in one piece scrolls by instead of jumping in.
 
+use crate::edits::Files;
 use crate::format::{Code, Formatter, Mode, Room, code_blocks};
 use crate::pics;
 use crate::sharp::Spot;
@@ -166,6 +167,8 @@ struct Rows {
     /// for `What::Reread`
     reread: Option<String>,
     parts: [Vec<(Mode, Formatter)>; 2],
+    /// what was known of the files before each tool call of the prompt, and before the answer
+    files: (HashMap<usize, Arc<Files>>, Option<Arc<Files>>),
     rows: [Vec<Row>; 2],
     heads: [Vec<Head>; 2],
 }
@@ -315,12 +318,18 @@ impl Feed {
         self.pace = if rows.len() < 3 { 0.0 } else { self.pace }.max(rows.len() as f64 / BLOCK).clamp(ROWS.min(fastest), fastest);
         let step = self.pace * dt.min(2.0 / PICTURES) + self.rest.1;
         let stop = rows.get(step as usize).copied();
-        self.rest.1 = if stop.is_some() { step.fract() } else { 0.0 };
+        self.rest.1 = match stop {
+            // all these rows stand for one place in the text (the lines that an edit takes out): save up for them
+            Some(s) if s <= (i, u) => step,
+            Some(_) => step.fract(),
+            None => 0.0,
+        };
 
         let ahead = lim[i].saturating_sub(u) + lim[i + 1..].iter().sum::<usize>();
         let reading = part.is_some() && i + 1 == v.len();
         let speed = (ahead as f64 / if reading { CATCH_UP_READING } else { CATCH_UP }).max(SLOWEST);
         let step = speed * dt + self.rest.0;
+        let was = (i, u);
         let mut n = (step as usize).min(ahead);
         self.rest.0 = if n == ahead { 0.0 } else { step.fract() };
         loop {
@@ -335,7 +344,7 @@ impl Feed {
             u = 0;
         }
         if let Some(stop) = stop {
-            (i, u) = (i, u).min(stop);
+            (i, u) = (i, u).min(stop.max(was));
         }
         self.cursor = Some((v[i].id, u));
     }
@@ -377,6 +386,12 @@ impl Feed {
     /// The row that an entry of the outline leads to.
     pub fn link(&self, x: u16, y: u16) -> Option<usize> {
         self.links.iter().find(|l| l.0.contains((x, y).into())).map(|l| l.1)
+    }
+
+    /// Brings a request to the top of the screen.
+    pub fn show(&mut self, id: u64) {
+        self.forget();
+        self.held = Some((id, 0));
     }
 
     /// Brings a row to the top of the screen.
@@ -544,6 +559,10 @@ impl Feed {
         if e.made_for[0] != Some((room, raw, p)) {
             e.made_for[0] = Some((room, raw, p));
             e.parts[0].clear();
+            if e.files.0.is_empty() {
+                e.files.0 = files_before(t);
+            }
+            let before = std::mem::take(&mut e.files.0);
             let mut v = vec![Row { at: 0, what: What::Blank }, Row { at: 0, what: What::Head }];
             if e.reread.is_some() {
                 v.push(Row { at: 0, what: What::Reread });
@@ -556,10 +575,12 @@ impl Feed {
                 1,
                 false,
                 prompt(t).iter().enumerate().map(|(i, p)| (look(false, i), p.1.as_str())),
+                &|i| before.get(&i).cloned(),
                 room,
                 false,
             );
             e.rows[0] = v;
+            e.files.0 = before;
         }
         // the answer can change its parts without a new length, so a running one is always looked at
         let growing = t.end.is_none();
@@ -568,6 +589,10 @@ impl Feed {
                 e.parts[1].clear();
             }
             e.made_for[1] = Some((room, raw, p + o));
+            if e.files.1.is_none() && t.out.iter().any(|o| o.0 == Kind::Tool) {
+                e.files.1 = Some(Arc::new(Files::of(&t.all)));
+            }
+            let known = e.files.1.clone();
             let mut v = vec![];
             e.heads[1].clear();
             let at = add_rows(
@@ -577,6 +602,7 @@ impl Feed {
                 p,
                 true,
                 t.out.iter().enumerate().map(|(i, o)| (look(true, i), o.1.as_str())),
+                &|_| known.clone(),
                 room,
                 growing,
             );
@@ -953,6 +979,7 @@ fn add_rows<'a>(
     mut at: usize,
     out: bool,
     parts: impl Iterator<Item = (Mode, &'a str)>,
+    files: &dyn Fn(usize) -> Option<Arc<Files>>,
     room: Room,
     growing: bool,
 ) -> usize {
@@ -961,7 +988,9 @@ fn add_rows<'a>(
         n = i + 1;
         if done.get(i).is_none_or(|d| d.0 != mode) {
             done.truncate(i);
-            done.push((mode, Formatter::new(mode, room)));
+            let mut f = Formatter::new(mode, room);
+            f.files = files(i).filter(|_| mode == Mode::Call).unwrap_or_default();
+            done.push((mode, f));
         }
         if s.is_empty() {
             continue;
@@ -975,6 +1004,21 @@ fn add_rows<'a>(
     }
     done.truncate(n);
     at
+}
+
+/// What the conversation has shown of files, before each call in the prompt that may change one.
+fn files_before(t: &Talk) -> HashMap<usize, Arc<Files>> {
+    let edits = |m: &Msg| m.0 == "tool call" && ["\"input\"", "\"patch\"", "old", "diff"].iter().any(|k| m.1.contains(k));
+    let Some(last) = prompt(t).iter().rposition(edits) else { return HashMap::new() };
+    let mut f = Files::of(&t.all[..t.known.0.min(t.all.len())]);
+    let mut out = HashMap::new();
+    for (i, m) in prompt(t).iter().enumerate().take(last + 1) {
+        if edits(m) {
+            out.insert(i, Arc::new(f.clone()));
+        }
+        f.add(&m.0, &m.1);
+    }
+    out
 }
 
 /// A row as it looks when the text is shown up to `upto`.
@@ -1380,6 +1424,20 @@ mod tests {
     fn asks_for_the_permission() {
         let t: String = explain(&Note::NeedsGrant("/a b/llamatop-tap".into())).iter().map(|l| l.to_string()).collect();
         assert!(t.contains("sudo setcap cap_net_raw=ep '/a b/llamatop-tap'"));
+    }
+
+    #[test]
+    fn an_edit_is_a_diff_while_it_is_written() {
+        let read = format!("[a.txt#A1B2]\n{}", (1..80).map(|i| format!("{i}:line {i}\n")).collect::<String>());
+        let prompt = vec![("user", "go".to_string()), ("tool call", "read {\"path\": \"a.txt\"}".into()), ("tool", read)];
+        let mut s = Screen::new(vec![talk(1, vec![(Kind::Tool, "edit {\"input\": \"[a.txt#A1B2]\\n".into())], prompt, End::Running)]);
+        s.after(4.0);
+        s.say(0, "PUT 3.=60:\\n+first\\n+sec");
+        let t = s.after(4.0);
+        assert!(t.contains("-60│line 60") && t.contains("+3│first") && t.contains("+4│sec"), "{t}");
+        s.say(0, "ond\\nCUT 70\"}");
+        let t = s.after(4.0);
+        assert!(t.contains("+4│second") && t.contains("⋯") && t.contains("-70│line 70") && t.contains("14│line 71"), "{t}");
     }
 
     #[test]
