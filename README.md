@@ -60,6 +60,8 @@ llamatop --help                   # all options
 | `[[` `]]` | Live tab: the request before or after |
 | `/`, then `n` `N` | Live tab: search, next and previous match; elsewhere: show only the log lines with this text |
 | `Esc` | end the search |
+| `t`, then `j` `k` `h` `l` | the tree: choose, fold and unfold; `Enter` goes back to the text |
+| `T` | show or hide the tree |
 | `H` `L`, `0` `$` | Live and Log tab: sideways, to the start, to the end of long lines |
 | `z` | seconds per column in the charts |
 | `space` | hold the screen still |
@@ -76,7 +78,7 @@ llamatop --help                   # all options
 | `?` | help |
 | `q` | quit |
 
-**Mouse:** the wheel scrolls, and on the lower border it goes sideways. Pull at the text to move it any way. Tabs, servers, scroll bars, the outline,
+**Mouse:** the wheel scrolls, and on the lower border it goes sideways. Pull at the text to move it any way. Tabs, servers, scroll bars, the tree, the outline,
 requests and the keys in the last line can be clicked. On the Live tab the right button copies the code or text under it. To select text, hold `Shift` in most terminals, press `m`, or start with `--no-mouse`.
 
 ![The Requests tab: totals and a table of every request](docs/requests.png)
@@ -118,6 +120,23 @@ the packets of that server's own address, and gives up the permission once its s
   after you press `i`, because an address written by a model can carry data out.
 - The text is one long scroll. A request that repeats an earlier conversation adds only its new messages. A long block runs by at a
   speed the eye can follow; `↑` looks back at it, up to 200 requests or 8 MB of text.
+
+## The tree: who is asking
+
+![The tree beside the Live tab: programs, sessions and subagents, and what each of them is doing](docs/tree.png)
+
+At the left of the Live, Context, Runs and History tabs is a tree: the whole system, the programs (Claude Code, Codex, OpenCode, …), their
+sessions, and the subagents in those. Each line says what is going on there: waiting for a slot, reading, thinking, writing, calling a tool,
+running tools between two requests, or for how long it has been quiet. Choose a line, and the tab shows only that part, from everything down
+to one subagent. A session with subagents has a line `main agent` for itself without them.
+
+- Only what goes through this server is in it, not sessions that use another model.
+- Claude Code, Codex, OpenCode and Kilo say in each request which session and subagent it is from. oh-my-pi names the session, and its
+  subagents are found by the words of the `task` call that started them. Pi and Hermes name nothing, so their requests are put together by the
+  conversation they go on with. Two subagents that are started with the same words can then be mixed up.
+- On the History tab it has the requests since version 0.6. Older ones are only in the whole system. Names of sessions are text and
+  not saved, so sessions from before the last start of llamatop are named by their time.
+- On a terminal with less than 106 columns it only shows up while you use it (`t`).
 
 ## The Context tab
 
@@ -200,7 +219,7 @@ that long to show up. `r` reads them at once.
 ## What it writes
 
 - `~/.local/share/llamatop/history.jsonl`: for each finished request the time, token counts and speeds, with the name of the model and the
-  flags of the server. No text, no addresses, no folders, no keys. `--no-history` keeps it from being written or read.
+  flags of the server, and the name of the program with the ids of its session and subagent. No text, no addresses, no folders, no keys. `--no-history` keeps it from being written or read.
 - A conversation, when you press `S`. Only you can read the file.
 
 ## Limits

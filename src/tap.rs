@@ -6,6 +6,7 @@
 use crate::cache::{self, Change};
 use crate::packet::{self, Segment};
 use crate::template::{Cutter, Named};
+use crate::who::{self, Who};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -73,6 +74,9 @@ pub struct Talk {
     pub id: u64,
     /// the program that asked, from its User-Agent
     pub from: String,
+    pub who: Who,
+    /// what a subagent was asked to do, in the words of the call that made it
+    pub task: Option<String>,
     pub start: f64,
     pub first: Option<f64>,
     pub end: Option<f64>,
@@ -222,10 +226,11 @@ impl Tap {
         }
     }
 
-    fn begin(&mut self, from: String, prompt: Option<Vec<(String, String)>>, streams: bool, now: f64) -> u64 {
-        let seen = prompt.is_some();
-        let prompt = prompt.unwrap_or_default();
+    fn begin(&mut self, head: &Head, body: Option<&Value>, streams: bool, now: f64) -> u64 {
+        let seen = body.is_some();
+        let prompt = body.map(prompt_of).unwrap_or_default();
         let keys: Vec<u64> = prompt.iter().map(key_of).collect();
+        let (who, task) = self.sender(head, body.unwrap_or(&Value::Null), &prompt, &keys, now);
         let n = self.seen_before(&prompt, &keys);
         // what an earlier request has too is kept only once
         let old: HashMap<u64, &Msg> = self.talks.iter().flat_map(|t| t.keys.iter().copied().zip(t.all.iter())).collect();
@@ -237,7 +242,9 @@ impl Tap {
         self.next_id += 1;
         self.talks.push_back(Arc::new(Talk {
             id: self.next_id,
-            from,
+            from: head.agent.clone(),
+            who,
+            task,
             start: now,
             first: None,
             end: None,
@@ -254,6 +261,26 @@ impl Tap {
             all: Arc::new(all),
         }));
         self.next_id
+    }
+
+    fn sender(&self, head: &Head, body: &Value, prompt: &[(String, String)], keys: &[u64], now: f64) -> (Who, Option<String>) {
+        let system = prompt.iter().find(|m| m.0 == "system" || m.0 == "developer").map_or("", |m| &m.1);
+        let title = head.sender.iter().find(|h| h.0 == "x-title").map(|h| h.1.as_str());
+        // without a head it was on its way before anybody listened
+        let harness = if head.path.is_empty() { "began earlier".into() } else { who::harness(&head.agent, title, system) };
+        let (id, mut parent) = who::named(&head.sender, body);
+        let talks = || self.talks.iter().map(|t| &**t);
+        let id = id.unwrap_or_else(|| who::guess(&harness, keys, talks(), now));
+        let mut task = None;
+        if let Some(t) = talks().rev().find(|t| t.who.id == id && t.task.is_some()) {
+            (parent, task) = (parent.or(t.who.parent.clone()), t.task.clone());
+        } else if parent.is_some() || talks().filter(|t| t.who.id == id).count() < 5 {
+            let text = prompt.iter().filter(|m| m.0 == "user").map(|m| m.1.as_str()).collect::<Vec<_>>().join("\n");
+            if let Some((p, t)) = who::spawner(&harness, &id, &text, talks()) {
+                (parent, task) = (parent.or(Some(p)), Some(t));
+            }
+        }
+        (Who { harness, id, parent }, task)
     }
 
     /// The earlier request that has the longest beginning in common with this prompt. The last one
@@ -289,14 +316,14 @@ impl Tap {
                 c.req.keep = !c.skip;
             }
             (true, Event::End(body)) => {
-                let (skip, from, old) = (c.skip, c.req.head.agent.clone(), c.talk.take());
+                let (skip, head, old) = (c.skip, c.req.head.clone(), c.talk.take());
                 if let Some(id) = old {
                     self.end(id, End::Cut, now);
                 }
                 if !skip {
                     let v = body.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
                     let streams = v.as_ref().is_none_or(|v| v["stream"] == true);
-                    let id = self.begin(from, v.as_ref().map(prompt_of), streams, now);
+                    let id = self.begin(&head, v.as_ref(), streams, now);
                     self.conns.get_mut(&key).unwrap().talk = Some(id);
                 }
             }
@@ -310,7 +337,7 @@ impl Tap {
                     Some(id) => id,
                     None if parts.is_empty() => return,
                     None => {
-                        let id = self.begin(String::new(), None, true, now);
+                        let id = self.begin(&Head::default(), None, true, now);
                         self.conns.get_mut(&key).unwrap().talk = Some(id);
                         id
                     }
@@ -387,6 +414,10 @@ fn key_of(m: &(String, String)) -> u64 {
 }
 
 impl Talk {
+    pub fn keys(&self) -> &[u64] {
+        &self.keys
+    }
+
     fn size(&self) -> usize {
         let p: usize = self.prompt.iter().flat_map(|p| p.iter()).map(|p| p.1.len()).sum();
         p + self.out.iter().map(|o| o.1.len()).sum::<usize>()
@@ -422,7 +453,7 @@ impl Talk {
 }
 
 /// Untrusted text for the terminal: keeps line breaks, drops escape sequences and control characters.
-fn clean(s: &str) -> String {
+pub fn clean(s: &str) -> String {
     if !s.contains(|c: char| c.is_control() && c != '\n') {
         return s.to_string();
     }
@@ -495,6 +526,8 @@ struct Head {
     post: bool,
     status: u16,
     agent: String,
+    /// headers that tell whose request it is
+    sender: Vec<(String, String)>,
     length: Option<u64>,
     chunked: bool,
     stream: bool,
@@ -520,6 +553,7 @@ impl Head {
                 "transfer-encoding" => h.chunked = v.to_ascii_lowercase().contains("chunked"),
                 "content-type" => h.stream = v.to_ascii_lowercase().starts_with("text/event-stream"),
                 "user-agent" => h.agent = crate::logs::sanitize(v).chars().take(40).collect(),
+                k if request && who::is_header(k) => h.sender.push((k.to_string(), v.to_string())),
                 _ => {}
             }
         }
@@ -948,6 +982,8 @@ pub mod tests {
         Arc::new(Talk {
             id,
             from: "omp/1".into(),
+            who: Who { harness: "oh-my-pi".into(), id: "s".into(), parent: None },
+            task: None,
             start: 1.0,
             first: (!out.is_empty()).then_some(1.5),
             end,
@@ -1050,6 +1086,50 @@ pub mod tests {
     }
 
     #[test]
+    fn sessions_and_subagents() {
+        let mut w = Wire::new();
+        let post = |w: &mut Wire, head: &str, m: &[(&str, &str)]| {
+            let m: Vec<Value> = m.iter().map(|m| json!({"role": m.0, "content": m.1})).collect();
+            let b = json!({"stream": true, "messages": m}).to_string();
+            w.ask(format!("POST /v1/chat/completions HTTP/1.1\r\n{head}content-length: {}\r\n\r\n{b}", b.len()).as_bytes());
+        };
+        let done = |w: &mut Wire, v: Value| {
+            w.sse_head();
+            w.delta(v);
+            w.event("[DONE]");
+            w.answer(b"0\r\n\r\n");
+        };
+        let who = |w: &Wire| (w.last().who.id.clone(), w.last().who.parent.clone());
+        // oh-my-pi names the session, but not whose subagent it is
+        let (a, b) = ("User-Agent: omp/19\r\nX-Session-Id: A\r\n", "User-Agent: omp/19\r\nX-Session-Id: B\r\n");
+        post(&mut w, a, &[("user", "start one")]);
+        done(&mut w, json!({"tool_calls": [{"function": {"name": "task", "arguments": "{\"tasks\":[{\"task\":\"count the files\"}]}"}}]}));
+        assert_eq!(who(&w), ("A".into(), None));
+        post(&mut w, b, &[("user", "<system-reminder>x</system-reminder> count the files")]);
+        done(&mut w, json!({"content": "3"}));
+        assert_eq!((who(&w), w.last().task.as_deref()), (("B".into(), Some("A".into())), Some("count the files")));
+        post(&mut w, b, &[("user", "now without these words")]);
+        assert_eq!(who(&w).1.as_deref(), Some("A"));
+        done(&mut w, json!({"content": "3"}));
+        // Pi names nothing: two conversations that begin with the same words
+        let pi = "User-Agent: pi (linux)\r\n";
+        let mut ids = vec![];
+        for m in [
+            &[("user", "hi")][..],
+            &[("user", "hi"), ("assistant", "one"), ("user", "more")],
+            &[("user", "ho")],
+            &[("user", "hi"), ("assistant", "one"), ("user", "more"), ("assistant", "x"), ("user", "y")],
+        ] {
+            w.now += 1.0;
+            post(&mut w, pi, m);
+            done(&mut w, json!({"content": "one"}));
+            ids.push(who(&w).0);
+        }
+        assert!(ids[0] == ids[1] && ids[1] == ids[3] && ids[0] != ids[2], "{ids:?}");
+        assert_eq!(w.last().who.harness, "Pi");
+    }
+
+    #[test]
     fn a_conversation_is_not_repeated() {
         let mut w = Wire::new();
         let m = |r: &str, c: &str| json!({"role": r, "content": c});
@@ -1074,7 +1154,7 @@ pub mod tests {
         assert_eq!((w.last().prompt.as_ref().unwrap().len(), w.last().known.0), (2, 0));
         let mut next = Tap::default();
         next.inherit(&w.tap);
-        assert_eq!((next.talks.len(), next.begin(String::new(), None, true, 0.0)), (3, 5));
+        assert_eq!((next.talks.len(), next.begin(&Head::default(), None, true, 0.0)), (3, 5));
     }
 
     #[test]

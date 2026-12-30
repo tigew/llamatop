@@ -1,10 +1,12 @@
 //! The speed of every request, kept in a file so that models and settings can be compared later.
-//! Only numbers and settings are written, never text.
+//! Only numbers, settings, and the name of the program with the id of its session are written, never text.
 
 use crate::logs::Req;
 use crate::server::{self, Info};
+use crate::tree::{Item, Pick, State, Tree};
+use crate::who::Who;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Write};
@@ -117,34 +119,53 @@ impl Group {
         (self.wrote.1 > 0.0).then(|| self.wrote.0 as f64 * 1000.0 / self.wrote.1)
     }
 
-    fn add(&mut self, at: f64, r: &Req) {
-        self.first = if self.requests == 0 { at } else { self.first.min(at) };
-        self.last = self.last.max(at);
+    fn add(&mut self, r: &Rec) {
+        self.first = if self.requests == 0 { r.at } else { self.first.min(r.at) };
+        self.last = self.last.max(r.at);
         self.requests += 1;
         // a handful of tokens says nothing about the speed
-        if r.prompt_tok >= 100 {
-            self.read = (self.read.0 + r.prompt_tok, self.read.1 + r.prompt_ms);
+        if r.read.0 >= 100 {
+            self.read = (self.read.0 + r.read.0, self.read.1 + r.read.1);
         }
-        if r.gen_tok >= 20 {
-            self.wrote = (self.wrote.0 + r.gen_tok, self.wrote.1 + r.gen_ms);
+        if r.wrote.0 >= 20 {
+            self.wrote = (self.wrote.0 + r.wrote.0, self.wrote.1 + r.wrote.1);
         }
         // without the cached part it is not known
         if let Some(c) = r.cached {
-            self.largest = self.largest.max(c + r.prompt_tok + r.gen_tok);
+            self.largest = self.largest.max(c + r.read.0 + r.wrote.0);
         }
         self.cached += r.cached.unwrap_or(0);
-        self.all_read += r.prompt_tok;
-        self.drafts = (self.drafts.0 + r.accepted, self.drafts.1 + r.drafted);
+        self.all_read += r.read.0;
+        self.drafts = (self.drafts.0 + r.drafts.0, self.drafts.1 + r.drafts.1);
+    }
+}
+
+/// A finished request.
+struct Rec {
+    setup: String,
+    at: f64,
+    cached: Option<u64>,
+    read: (u64, f64),
+    wrote: (u64, f64),
+    /// accepted and all
+    drafts: (u64, u64),
+}
+
+impl Rec {
+    fn of(setup: String, at: f64, r: &Req) -> Self {
+        Rec { setup, at, cached: r.cached, read: (r.prompt_tok, r.prompt_ms), wrote: (r.gen_tok, r.gen_ms), drafts: (r.accepted, r.drafted) }
     }
 }
 
 #[derive(Default)]
 pub struct History {
     path: Option<PathBuf>,
-    groups: HashMap<String, Group>,
-    /// (server, task): the log of a server is read again by each start of llamatop. A server is
+    setups: HashMap<String, Setup>,
+    /// By (server, task): the log of a server is read again by each start of llamatop. A server is
     /// its process id and start tick, which do not come together again.
-    known: HashSet<(String, i64)>,
+    done: HashMap<(String, i64), Rec>,
+    /// who sent them, which is known later than the numbers
+    whose: HashMap<(String, i64), Who>,
     pub note: Option<String>,
 }
 
@@ -195,11 +216,16 @@ impl History {
         let id = text(&v["s"]);
         if v["model"].is_string() {
             let flags = v["flags"].as_array().into_iter().flatten().map(text).collect();
-            self.groups.entry(id).or_default().setup = Setup { model: text(&v["model"]), build: text(&v["build"]), flags };
+            self.setups.insert(id, Setup { model: text(&v["model"]), build: text(&v["build"]), flags });
             return;
         }
         let (at, server, task) = (v["t"].as_f64().unwrap_or(0.0), text(&v["k"]), v["n"].as_i64().unwrap_or(-1));
-        if at <= 0.0 || !self.known.insert((server, task)) {
+        if v["w"].is_array() {
+            let who = Who { harness: text(&v["w"][0]), id: text(&v["w"][1]), parent: Some(text(&v["w"][2])).filter(|p| !p.is_empty()) };
+            self.whose.insert((server, task), who);
+            return;
+        }
+        if at <= 0.0 {
             return;
         }
         let n = |k: &str, i: usize| v[k][i].as_u64().unwrap_or(0);
@@ -214,39 +240,73 @@ impl History {
             drafted: n("d", 1),
             ..Default::default()
         };
-        self.groups.entry(id).or_default().add(at, &r);
+        self.done.entry((server, task)).or_insert_with(|| Rec::of(id, at, &r));
     }
 
     pub fn add(&mut self, server: &str, setup: &Setup, reqs: &[Req]) {
         let id = setup.id();
         let mut out = String::new();
-        if !self.groups.contains_key(&id) {
+        if !self.setups.contains_key(&id) {
             out = json!({"s": id, "model": setup.model, "build": setup.build, "flags": setup.flags}).to_string() + "\n";
         }
         let mut some = false;
         for r in reqs {
             let at = r.end.unwrap_or(r.start);
-            if r.gen_tok + r.prompt_tok == 0 || !self.known.insert((server.to_string(), r.task)) {
+            if r.gen_tok + r.prompt_tok == 0 || self.done.contains_key(&(server.to_string(), r.task)) {
                 continue;
             }
             some = true;
-            let g = self.groups.entry(id.clone()).or_default();
-            g.setup = setup.clone();
-            g.add(at, r);
+            self.setups.entry(id.clone()).or_insert_with(|| setup.clone());
+            self.done.insert((server.to_string(), r.task), Rec::of(id.clone(), at, r));
             let round = |x: f64| (x * 10.0).round() / 10.0;
             let v = json!({"t": at.round(), "k": server, "n": r.task, "s": id, "p": [r.prompt_tok, round(r.prompt_ms)], "c": r.cached, "g": [r.gen_tok, round(r.gen_ms)], "d": [r.accepted, r.drafted]});
             out.push_str(&format!("{v}\n"));
         }
-        if let Some(p) = self.path.clone().filter(|_| some)
-            && let Err(e) = append(&p, &out)
+        if some {
+            self.write(&out);
+        }
+    }
+
+    fn write(&mut self, s: &str) {
+        if let Some(p) = self.path.clone()
+            && let Err(e) = append(&p, s)
         {
             self.note = Some(format!("not saved: {}: {e}", p.display()));
         }
     }
 
-    /// The last used one first.
-    pub fn groups(&self) -> Vec<Group> {
-        let mut v: Vec<Group> = self.groups.values().filter(|g| g.requests > 0).cloned().collect();
+    /// Whose requests they were: (server, task).
+    pub fn tell(&mut self, senders: Vec<(String, i64, Who)>) {
+        let mut out = String::new();
+        for (server, task, w) in senders {
+            out.push_str(&format!("{}\n", json!({"k": server, "n": task, "w": [w.harness, w.id, w.parent]})));
+            self.whose.insert((server, task), w);
+        }
+        if !out.is_empty() {
+            self.write(&out);
+        }
+    }
+
+    /// Without the requests from before their senders were kept.
+    pub fn tree(&self) -> Tree {
+        let mut v: Vec<(&Who, &Rec)> = self.whose.iter().filter_map(|(k, w)| Some((w, self.done.get(k)?))).collect();
+        v.sort_by(|a, b| a.1.at.total_cmp(&b.1.at));
+        Tree::new(v.into_iter().map(|(who, r)| {
+            let start = r.at - (r.read.1 + r.wrote.1) / 1000.0;
+            Item { who, title: "", rank: 0, start, end: r.at, state: State::Idle }
+        }))
+    }
+
+    /// Of a part of the tree. The last used one first.
+    pub fn groups(&self, tree: &Tree, pick: &Pick) -> Vec<Group> {
+        let mut m: HashMap<&str, Group> = HashMap::new();
+        for (k, r) in &self.done {
+            if *pick == Pick::All || self.whose.get(k).is_some_and(|w| tree.covers(pick, w)) {
+                m.entry(&r.setup).or_default().add(r);
+            }
+        }
+        let setup = |id: &str| self.setups.get(id).cloned().unwrap_or_default();
+        let mut v: Vec<Group> = m.into_iter().map(|(id, g)| Group { setup: setup(id), ..g }).collect();
         v.sort_by(|a, b| b.last.total_cmp(&a.last));
         v
     }
@@ -307,12 +367,15 @@ mod tests {
         h.add("1@2", &a, &[req(2, 1010.4, 50.0)]);
         h.add("3@4", &b, &[req(1, 2000.0, 20.0)]);
         h.add("1@5", &a, &[req(1, 90_000.0, 50.0)]);
+        let who = |id: &str, parent: Option<&str>| Who { harness: "X".into(), id: id.into(), parent: parent.map(String::from) };
+        // one is told before its numbers are there
+        h.tell(vec![("1@2".into(), 1, who("s", None)), ("3@4".into(), 1, who("c", Some("s"))), ("9@9".into(), 1, who("t", None))]);
         // something broken in the file does no harm
         append(&p, "{\"t\":1,\"k\"\nnull\n[]\n{\"t\":5,\"s\":3,\"p\":7}\n").unwrap();
         for _ in 0..2 {
             h = History::open(Some(p.clone()), true);
             h.add("1@2", &a, &[req(2, 1010.0, 50.0)]);
-            let g = h.groups();
+            let g = h.groups(&Tree::default(), &Pick::All);
             let g: Vec<_> = g.iter().filter(|g| !g.setup.model.is_empty()).collect();
             assert_eq!(
                 g.iter().map(|g| (g.requests, g.write_tps().unwrap().round(), g.read_tps())).collect::<Vec<_>>(),
@@ -320,10 +383,12 @@ mod tests {
             );
             assert_eq!((g[1].setup.clone(), h.note.clone()), (b.clone(), None));
         }
-        let n = h.groups().iter().map(|g| g.requests).sum::<u64>();
+        let part = |p: Pick| h.groups(&h.tree(), &p).iter().map(|g| g.requests).collect::<Vec<_>>();
+        assert_eq!((part(Pick::Harness("X".into())), part(Pick::Only("s".into())), part(Pick::Node("c".into()))), (vec![1, 1], vec![1], vec![1]));
+        let n = h.groups(&Tree::default(), &Pick::All).iter().map(|g| g.requests).sum::<u64>();
         shorten(&p).unwrap();
         h = History::open(Some(p), true);
-        assert!(h.groups().iter().map(|g| g.requests).sum::<u64>() < n && h.groups[&b.id()].setup == b);
+        assert!(h.groups(&Tree::default(), &Pick::All).iter().map(|g| g.requests).sum::<u64>() < n && h.setups[&b.id()] == b);
         fs::remove_dir_all(d).unwrap();
     }
 

@@ -136,6 +136,8 @@ pub struct Feed {
     pub loops: HashMap<u64, String>,
     /// the sign for the columns, on the border at the bottom
     pub sign: Rect,
+    /// the part of the tree that is shown, if it is not all
+    pub only: Option<String>,
 }
 
 /// A place that the outline and the scroll bar show.
@@ -375,6 +377,13 @@ impl Feed {
     fn forget(&mut self) {
         (self.held, self.hit) = (None, None);
         self.matches.clear();
+    }
+
+    /// Other requests are shown from now on: begin at their end.
+    pub fn restart(&mut self) {
+        self.forget();
+        self.order.clear();
+        (self.cursor, self.last, self.side) = (None, None, 0);
     }
 
     pub fn stop_search(&mut self) {
@@ -800,6 +809,9 @@ impl Feed {
         s.push(format!("  {}", dur(t.end.unwrap_or(now) - t.start)).into());
         if !t.from.is_empty() {
             s.push(format!("  for {}", t.from).fg(DIM));
+        }
+        if let Some(o) = &self.only {
+            s.push(format!("  only {}", o.chars().take(30).collect::<String>()).fg(WARN));
         }
         if let Some(how) = self.loops.get(&t.id) {
             s.push(format!("  goes round in circles: {how}").fg(BAD).bold());

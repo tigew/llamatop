@@ -28,8 +28,10 @@ mod starts;
 mod system;
 mod tap;
 mod template;
+mod tree;
 mod ui;
 mod watch;
+mod who;
 
 use ratatui::crossterm::event::{self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, Event, KeyEventKind};
 use ratatui::crossterm::style::Print;
@@ -298,6 +300,7 @@ fn run(shared: &Mutex<Shared>, app: &mut ui::App) -> io::Result<()> {
             if app.is_live() {
                 wait = wait.min(Duration::from_millis(50));
             }
+            let tab = app.tab();
             // all that is there, as a wheel sends many at once
             while event::poll(wait)? {
                 let e = event::read()?;
@@ -312,6 +315,11 @@ fn run(shared: &Mutex<Shared>, app: &mut ui::App) -> io::Result<()> {
                 };
                 if quit {
                     return Ok(());
+                }
+                if app.tab() != tab {
+                    // some tabs have data of their own
+                    next = Instant::now();
+                    break;
                 }
                 wait = Duration::ZERO;
             }

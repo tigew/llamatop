@@ -248,7 +248,7 @@ mod tests {
             };
             h.add(&i.to_string(), &setup, &(0..30).map(req).collect::<Vec<_>>());
         }
-        h.groups()
+        h.groups(&Default::default(), &Default::default())
     }
 
     fn args(s: &str) -> Vec<String> {

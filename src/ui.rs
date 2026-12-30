@@ -11,6 +11,7 @@ use crate::server::{self, Health, Info, Slot};
 use crate::starts::{self, Report, Start};
 use crate::system::{Proc, Sys};
 use crate::tap::{End, Kind, Note, Talk};
+use crate::tree::{self, Pick, Side};
 use crate::watch::{self, Look, Notice, Watch};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::prelude::*;
@@ -178,6 +179,13 @@ pub struct App {
     /// the text itself is being pulled, from here
     pulled: Option<(u16, u16)>,
     feed: Feed,
+    /// the tree of the tabs about requests, and that of the history
+    sides: [Side; 2],
+    tree_on: bool,
+    /// the keys move in the tree
+    in_tree: bool,
+    /// requests with text on the selected server, also those that the tree leaves out
+    all_talks: usize,
     zoom: usize,
     interval: f64,
     paused: bool,
@@ -231,6 +239,10 @@ impl App {
             dragging: false,
             pulled: None,
             feed: Feed::default(),
+            sides: [Side::default(), Side::folded()],
+            tree_on: true,
+            in_tree: false,
+            all_talks: 0,
             zoom: 0,
             interval,
             paused: false,
@@ -323,7 +335,19 @@ impl App {
         }
         let servers = sh.servers.clone();
         let (gpus, gpu_error, gpu_hist, sys) = (sh.gpus.clone(), sh.gpu_error.clone(), sh.gpu_hist.clone(), sh.sys.clone());
-        let past = if self.tab == PAST || self.tab == CONFIG { sh.history.groups() } else { std::mem::take(&mut self.view.past) };
+        if self.tab == PAST {
+            let mut t = sh.history.tree();
+            for b in self.books.values() {
+                t.name_all(b.tree(crate::now()).titles());
+            }
+            self.sides[1].set(t);
+        }
+        let side = &self.sides[1];
+        let past = match self.tab {
+            PAST => sh.history.groups(&side.tree, &side.pick),
+            CONFIG => sh.history.groups(&side.tree, &Pick::All),
+            _ => std::mem::take(&mut self.view.past),
+        };
         let (place, past_note) = (sh.history.place(), sh.history.note.clone());
         drop(sh);
         let now = crate::now();
@@ -375,6 +399,107 @@ impl App {
         if self.index().is_none() {
             self.selected = self.view.servers.first().map(|s| s.info.key.clone());
         }
+        let senders: Vec<_> = self.books.values_mut().flat_map(Book::senders).collect();
+        if !senders.is_empty() {
+            shared.lock().unwrap().history.tell(senders);
+        }
+        self.look_again();
+    }
+
+    /// Makes the tree of the selected server, and applies what is chosen in it.
+    fn look_again(&mut self) {
+        let Some(i) = self.index() else { return };
+        let key = book_of(&self.view.servers[i].info);
+        let Some(b) = self.books.get_mut(&key) else { return };
+        let side = &mut self.sides[0];
+        if side.set(b.tree(self.view.now)) {
+            self.feed.restart();
+        }
+        b.show(&side.tree, &side.pick);
+        self.feed.only = (side.pick != Pick::All).then(|| side.tree.name(&side.pick, self.view.now));
+    }
+
+    /// The number of the tree beside this tab.
+    fn side(&self) -> Option<usize> {
+        match self.tab {
+            LIVE | CONTEXT | RUNS => self.index().map(|_| 0),
+            PAST => Some(1),
+            _ => None,
+        }
+    }
+
+    /// Does something with the tree, and shows what is chosen after it.
+    fn in_side(&mut self, shared: &Mutex<Shared>, act: impl FnOnce(&mut Side, f64)) {
+        let Some(n) = self.side() else { return };
+        let (side, now) = (&mut self.sides[n], self.view.now);
+        let was = side.pick.clone();
+        act(side, now);
+        if side.pick == was {
+            return;
+        }
+        if n == 1 {
+            self.view.past = shared.lock().unwrap().history.groups(&side.tree, &side.pick);
+            self.scroll[PAST] = 0;
+            return;
+        }
+        (self.chosen, self.run, self.step) = (None, None, None);
+        (self.scroll[CONTEXT], self.scroll[RUNS]) = (0, 0);
+        self.feed.restart();
+        self.look_again();
+        // also while the screen is held still
+        self.take_talks(shared);
+        if self.paused && self.tab == LIVE {
+            let v = &self.view.servers[self.index().unwrap()];
+            self.feed.advance(&v.talks, None, Instant::now());
+        }
+    }
+
+    /// The text of the selected server, of what is chosen in the tree.
+    fn take_talks(&mut self, shared: &Mutex<Shared>) -> Option<f64> {
+        let i = self.index()?;
+        let servers = shared.lock().unwrap().servers.clone();
+        let s = servers.iter().find(|s| Some(&s.info.key) == self.selected.as_ref())?;
+        let t = s.tap.lock().unwrap();
+        let v = &mut self.view.servers[i];
+        v.note = t.note.clone();
+        v.talks = t.talks.iter().cloned().collect();
+        drop(t);
+        // this looks at all of them
+        let part = read_part(v);
+        self.all_talks = v.talks.len();
+        let side = &self.sides[0];
+        v.talks.retain(|t| side.tree.covers(&side.pick, &t.who));
+        part
+    }
+
+    fn tree_key(&mut self, code: KeyCode, ctrl: bool, shared: &Mutex<Shared>) -> bool {
+        use tree::Step::*;
+        let step = match code {
+            // a pair: gg here, gt and gT as everywhere
+            KeyCode::Char('g') if self.first == Some('g') => {
+                self.first = None;
+                First
+            }
+            _ if self.first.is_some() => return false,
+            KeyCode::Char('d') if ctrl => By(10),
+            KeyCode::Char('u') if ctrl => By(-10),
+            _ if ctrl => return false,
+            KeyCode::Char('j') | KeyCode::Down => By(1),
+            KeyCode::Char('k') | KeyCode::Up => By(-1),
+            KeyCode::PageDown => By(10),
+            KeyCode::PageUp => By(-10),
+            KeyCode::Char('h') | KeyCode::Left => Out,
+            KeyCode::Char('l') | KeyCode::Right => In,
+            KeyCode::Home => First,
+            KeyCode::Char('G') | KeyCode::End => Last,
+            KeyCode::Enter | KeyCode::Esc | KeyCode::Char('t') => {
+                self.in_tree = false;
+                return true;
+            }
+            _ => return false,
+        };
+        self.in_side(shared, |s, now| s.go(step, now));
+        true
     }
 
     /// Reads the journal once, and again while the numbers are on the screen.
@@ -423,6 +548,10 @@ impl App {
         }
     }
 
+    pub fn tab(&self) -> usize {
+        self.tab
+    }
+
     pub fn is_live(&self) -> bool {
         self.tab == LIVE && !self.paused
     }
@@ -431,25 +560,19 @@ impl App {
     pub fn update_live(&mut self, shared: &Mutex<Shared>) {
         let shown = [LIVE, CONTEXT, RUNS].contains(&self.tab) && !self.paused;
         let Some(i) = self.index().filter(|_| shown) else { return };
-        let servers = shared.lock().unwrap().servers.clone();
-        if let Some(s) = servers.iter().find(|s| Some(&s.info.key) == self.selected.as_ref()) {
-            let t = s.tap.lock().unwrap();
-            let v = &mut self.view.servers[i];
-            v.note = t.note.clone();
-            v.talks = t.talks.iter().cloned().collect();
-            drop(t);
-            self.view.now = crate::now();
-            let key = &v.info.key;
-            self.feed.loops = self.loops.iter().filter(|l| l.0.0 == *key).map(|l| (l.0.1, l.1.clone())).collect();
-            if self.tab == LIVE {
-                self.feed.advance(&v.talks, read_part(v), Instant::now());
-            } else if self.tab == RUNS {
-                let n = self.run.and_then(|id| self.book()?.runs().iter().position(|r| r.id == id));
-                self.scroll[RUNS] = n.unwrap_or(0);
-            } else if let Some(n) = self.chosen.and_then(|id| v.talks.iter().rev().position(|t| t.id == id)) {
-                // new requests come before it
-                self.scroll[CONTEXT] = n;
-            }
+        let part = self.take_talks(shared);
+        self.view.now = crate::now();
+        let v = &self.view.servers[i];
+        let key = &v.info.key;
+        self.feed.loops = self.loops.iter().filter(|l| l.0.0 == *key).map(|l| (l.0.1, l.1.clone())).collect();
+        if self.tab == LIVE {
+            self.feed.advance(&v.talks, part, Instant::now());
+        } else if self.tab == RUNS {
+            let n = self.run.and_then(|id| self.book()?.runs().iter().position(|r| r.id == id));
+            self.scroll[RUNS] = n.unwrap_or(0);
+        } else if let Some(n) = self.chosen.and_then(|id| v.talks.iter().rev().position(|t| t.id == id)) {
+            // new requests come before it
+            self.scroll[CONTEXT] = n;
         }
     }
 
@@ -486,6 +609,9 @@ impl App {
             self.help = false;
             return k.code == KeyCode::Char('q');
         }
+        if self.in_tree && self.side().is_some() && self.tree_key(k.code, ctrl, shared) {
+            return false;
+        }
         let first = self.first.take();
         if first.is_some() && k.code == KeyCode::Esc {
             return false;
@@ -504,6 +630,8 @@ impl App {
             _ if ctrl => return false,
             (Some('g'), KeyCode::Char('t')) => self.tab = (self.tab + 1) % tabs,
             (Some('g'), KeyCode::Char('T')) => self.tab = (self.tab + tabs - 1) % tabs,
+            (_, KeyCode::Char('t')) if self.side().is_some() => (self.tree_on, self.in_tree) = (true, true),
+            (_, KeyCode::Char('T')) if self.side().is_some() => (self.tree_on, self.in_tree) = (!self.tree_on, false),
             (_, KeyCode::Char(c @ ('g' | '[' | ']'))) => self.first = Some(c),
             (_, KeyCode::Char('c')) if self.tab == LIVE => self.copy(Take::Code),
             (_, KeyCode::Char('y')) if self.tab == LIVE => self.copy(Take::Part),
@@ -550,6 +678,20 @@ impl App {
         // some terminals keep the wheel with Shift or Ctrl for themselves, so the lower border does it too
         // one after the other where a row is chosen
         let step = if self.tab >= CONTEXT { 1 } else { WHEEL };
+        if let Some(n) = self.side().filter(|&n| !self.help && self.sides[n].contains(m.column, m.row)) {
+            match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    (self.typing, self.dragging, self.pulled) = (false, false, None);
+                    self.in_side(shared, |s, now| s.click(m.column, m.row, now));
+                }
+                MouseEventKind::ScrollUp => self.sides[n].wheel(-WHEEL),
+                MouseEventKind::ScrollDown => self.sides[n].wheel(WHEEL),
+                MouseEventKind::Drag(_) if self.dragging => self.drag(m.row),
+                MouseEventKind::Up(_) => (self.dragging, self.pulled) = (false, None),
+                _ => {}
+            }
+            return false;
+        }
         let sideways = !m.modifiers.is_empty() || !self.sign.is_empty() && m.row == self.sign.y;
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => return self.click(m.column, m.row, shared),
@@ -731,6 +873,8 @@ impl App {
                     self.scroll = [0; 8];
                     (self.scroll[PAST], self.chosen, self.run, self.step) = (past, None, None, None);
                     self.feed = Feed::default();
+                    self.sides[0] = Side::default();
+                    self.look_again();
                 }
             }
             _ => {}
@@ -820,6 +964,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let [head, body, alert, foot] =
         Layout::vertical([Constraint::Length(3), Constraint::Min(1), Constraint::Length(n_alerts), Constraint::Length(1)]).areas(area);
     draw_head(f, head, app, idx);
+    let mut body = body;
+    let side = app.side();
+    app.sides.iter_mut().for_each(Side::hide);
+    if let Some(n) = side.filter(|_| app.tree_on && (app.in_tree || body.width >= tree::WIDTH + tree::BESIDE)) {
+        let [l, r] = Layout::horizontal([Constraint::Length(tree::WIDTH), Constraint::Fill(1)]).areas(body);
+        app.sides[n].draw(f, l, app.in_tree, app.view.now);
+        body = r;
+    }
     match idx {
         _ if app.tab == PAST => {
             app.scroll[PAST] = app.scroll[PAST].min(app.view.past.len().saturating_sub(1));
@@ -858,6 +1010,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 let (bar, rows, from) = crate::context::draw(f, body, &s.talks, app.scroll[CONTEXT], n_ctx);
                 (app.bar, app.page) = (bar, rows.height as usize);
                 rows_to_click(&mut app.clicks, rows, from);
+            }
+            LIVE | CONTEXT if app.view.servers[i].talks.is_empty() && app.all_talks > 0 => {
+                let t = "\n The text of this part of the tree is not kept any more.\n The Runs and History tabs still have its numbers.";
+                let title = if app.tab == LIVE { "Live" } else { "Context" };
+                f.render_widget(Paragraph::new(t).fg(DIM).wrap(Wrap { trim: false }).block(panel(title.bold())), body);
             }
             CONTEXT => crate::live::explain_to(f, body, "Context", &app.view.servers[i].note),
             _ => {
@@ -1012,6 +1169,8 @@ fn draw_foot(f: &mut Frame, a: Rect, app: &mut App) {
             ("S", "save"),
             ("f", "raw"),
             ("o", "outline"),
+            ("t", "who"),
+            ("T", if app.tree_on { "hide tree" } else { "show tree" }),
             ("w", if app.feed.wrap { "unwrap" } else { "wrap" }),
             ("i", "pictures"),
             ("m", if app.mouse { "select text" } else { "use mouse" }),
@@ -1020,6 +1179,7 @@ fn draw_foot(f: &mut Frame, a: Rect, app: &mut App) {
             let live = app.tab == LIVE;
             let nothing = match k {
                 "f" | "i" | "o" | "w" | "c" | "y" => !live,
+                "t" | "T" => app.side().is_none(),
                 "S" => !live && app.tab != CONTEXT,
                 "{}" | "Enter" => app.tab != RUNS,
                 "z" | "e" => live || app.tab >= CONTEXT,
@@ -1062,6 +1222,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("{ }", "live: message, thinking, answer before, after"),
         ("{ }, Enter", "runs: request before, after; show its text"),
         ("[[ ]]", "live: request before, after"),
+        ("t, then j k h l", "tree: choose, fold; the tab shows only that part"),
+        ("T", "tree: show or hide it"),
         ("H L, 0 $", "live, log: sideways, to the start, to the end"),
         ("/ n N", "live: search, next and previous match"),
         ("c", "live: copy the code on the screen"),
@@ -1912,7 +2074,7 @@ mod tests {
                 &[Req { task: i as i64, end: Some(3000.0 + i as f64), prompt_tok: 500, prompt_ms: 100.0, gen_tok: 100, gen_ms: ms, ..Default::default() }],
             );
         }
-        (a.view.past, a.view.place) = (h.groups(), h.place());
+        (a.view.past, a.view.place) = (h.groups(&Default::default(), &Pick::All), h.place());
         let mut book = Book::default();
         book.update("k", a.view.servers[0].talks.iter(), &[], true, a.view.now);
         a.books.insert(book_of(&a.view.servers[0].info), book);
@@ -1947,11 +2109,73 @@ mod tests {
         // by the mouse
         let t = to_text(&mut a, 140, 40);
         let y = t.lines().position(|l| l.contains("first request")).unwrap();
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, y as u16);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 45, y as u16);
         assert_eq!(a.chosen, Some(1));
         a.view.servers[0].talks.clear();
         a.view.servers[0].note = Note::NeedsGrant("/x".into());
         assert!(to_text(&mut a, 140, 40).contains("setcap"));
+    }
+
+    #[test]
+    fn the_tree_filters_the_tabs() {
+        let mut a = full_app();
+        let who = |h: &str, id: &str, parent: Option<&str>| crate::who::Who { harness: h.into(), id: id.into(), parent: parent.map(String::from) };
+        let m = |n: u64, w| {
+            let mut t = crate::tap::tests::talk(n, vec![(Kind::Answer, format!("answer number {n}"))], vec![("user", format!("question {n}"))], End::Done);
+            Arc::make_mut(&mut t).who = w;
+            t
+        };
+        let talks = [m(11, who("Codex", "a", None)), m(12, who("Codex", "b", Some("a"))), m(13, who("Kilo", "c", None))];
+        let mut book = Book::default();
+        book.update("k", talks.iter(), &[], true, a.view.now);
+        a.books.insert(book_of(&a.view.servers[0].info), book);
+        a.look_again();
+        press(&mut a, "5");
+        // what `take_talks` does with a real server
+        let see = |a: &mut App| {
+            a.view.servers[0].talks = talks.iter().filter(|t| a.sides[0].tree.covers(&a.sides[0].pick, &t.who)).cloned().collect();
+            a.all_talks = 3;
+            let v = a.view.servers[0].talks.clone();
+            a.feed.advance(&v, None, Instant::now());
+            let t = to_text(a, 150, 40);
+            let n: Vec<u32> = (11..14).filter(|n| t.contains(&format!("answer number {n}"))).collect();
+            (n, t)
+        };
+        let (n, t) = see(&mut a);
+        assert!(n == [11, 12, 13] && t.contains("Whole system") && t.contains("question 12"), "{t}");
+        press(&mut a, "tj");
+        let (n, t) = see(&mut a);
+        assert!(n == [11, 12] && t.contains("only Codex"), "{t}");
+        press(&mut a, "jj");
+        assert_eq!(see(&mut a).0, [11]);
+        press(&mut a, "j");
+        assert_eq!(see(&mut a).0, [12]);
+        // the keys belong to the text again, and the other tabs show the same part
+        press(&mut a, "\n8");
+        assert!(!a.in_tree && a.book().unwrap().runs().len() == 1);
+        press(&mut a, "t");
+        press(&mut a, "gT");
+        assert!(a.in_tree && a.tab == PAST);
+        a.in_tree = false;
+        a.tab = LIVE;
+        let y = see(&mut a).1.lines().position(|l| l.contains("Kilo")).unwrap() as u16;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 6, y);
+        assert_eq!(see(&mut a).0, [13]);
+        // without the tree the title still says that something is left out
+        press(&mut a, "T");
+        let t = see(&mut a).1;
+        assert!(!t.contains("Whole system") && t.contains("only Kilo"), "{t}");
+        // text that is gone
+        a.view.servers[0].talks.clear();
+        assert!(to_text(&mut a, 150, 40).contains("not kept any more"));
+        // narrow: only while it is used
+        press(&mut a, "T");
+        assert!(!to_text(&mut a, 90, 30).contains("Whole system"));
+        press(&mut a, "t");
+        assert!(to_text(&mut a, 90, 30).contains("Whole system"));
+        for (w, h) in [(20, 5), (36, 8), (37, 9), (104, 5)] {
+            to_text(&mut a, w, h);
+        }
     }
 
     #[test]
@@ -1973,7 +2197,7 @@ mod tests {
     fn the_runs_tab() {
         let mut a = full_app();
         press(&mut a, "8");
-        let t = to_text(&mut a, 140, 40);
+        let t = to_text(&mut a, 170, 40);
         for x in ["where the time went", " see ", "omp/1", "Timeline", "request 1", "1000 from the cache", "answer"] {
             assert!(t.contains(x), "{x} is missing:\n{t}");
         }
@@ -1988,13 +2212,13 @@ mod tests {
         // by the mouse: a run, then its request, twice to open it
         let t = to_text(&mut a, 140, 40);
         let y = t.lines().position(|l| l.contains("answer ")).unwrap() as u16;
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, 6);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 45, 6);
         assert_eq!(a.scroll[RUNS], 1);
         to_text(&mut a, 140, 40);
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, y);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 45, y);
         assert!(a.step.is_some() && a.tab == RUNS);
         to_text(&mut a, 140, 40);
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, y);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 45, y);
         assert_eq!(a.tab, LIVE);
         press(&mut a, "8");
         a.view.servers[0].talks.clear();

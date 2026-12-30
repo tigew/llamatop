@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 - 2026-12-30
+
+- A tree at the left of the Live, Context, Runs and History tabs: programs, their sessions, and the subagents in those, each with what it is
+  doing. The tab shows only the part that is chosen. `t` goes to the tree, `T` hides it.
+- The history file also keeps the name of the program and the ids of its session and subagent.
+- Fixed: on the Runs tab a request could be listed twice, or with the times of another one, if the next one began right after it or if the
+  server took long to start.
+
 ## 0.5.0 - 2026-12-30
 
 - New Runs tab: the requests of one task together, with a timeline of when each of them waited, read, thought, wrote and called tools,
