@@ -221,7 +221,12 @@ impl History {
         }
         let (at, server, task) = (v["t"].as_f64().unwrap_or(0.0), text(&v["k"]), v["n"].as_i64().unwrap_or(-1));
         if v["w"].is_array() {
-            let who = Who { harness: text(&v["w"][0]), id: text(&v["w"][1]), parent: Some(text(&v["w"][2])).filter(|p| !p.is_empty()) };
+            let who = Who {
+                place: crate::far::place_in(&server).to_string(),
+                harness: text(&v["w"][0]),
+                id: text(&v["w"][1]),
+                parent: Some(text(&v["w"][2])).filter(|p| !p.is_empty()),
+            };
             self.whose.insert((server, task), who);
             return;
         }
@@ -278,7 +283,9 @@ impl History {
     /// Whose requests they were: (server, task).
     pub fn tell(&mut self, senders: Vec<(String, i64, Who)>) {
         let mut out = String::new();
-        for (server, task, w) in senders {
+        for (server, task, mut w) in senders {
+            // all servers of this machine are one here, as their addresses come and go
+            w.place = crate::far::place_in(&server).to_string();
             out.push_str(&format!("{}\n", json!({"k": server, "n": task, "w": [w.harness, w.id, w.parent]})));
             self.whose.insert((server, task), w);
         }
@@ -297,11 +304,24 @@ impl History {
         }))
     }
 
+    /// The servers that it knows.
+    pub fn places(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.done.keys().map(|k| crate::far::place_in(&k.0).to_string()).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
     /// Of a part of the tree. The last used one first.
     pub fn groups(&self, tree: &Tree, pick: &Pick) -> Vec<Group> {
         let mut m: HashMap<&str, Group> = HashMap::new();
         for (k, r) in &self.done {
-            if *pick == Pick::All || self.whose.get(k).is_some_and(|w| tree.covers(pick, w)) {
+            let all = match pick {
+                Pick::All => true,
+                Pick::Server(p) => p == crate::far::place_in(&k.0),
+                _ => false,
+            };
+            if all || self.whose.get(k).is_some_and(|w| tree.covers(pick, w)) {
                 m.entry(&r.setup).or_default().add(r);
             }
         }
@@ -367,7 +387,7 @@ mod tests {
         h.add("1@2", &a, &[req(2, 1010.4, 50.0)]);
         h.add("3@4", &b, &[req(1, 2000.0, 20.0)]);
         h.add("1@5", &a, &[req(1, 90_000.0, 50.0)]);
-        let who = |id: &str, parent: Option<&str>| Who { harness: "X".into(), id: id.into(), parent: parent.map(String::from) };
+        let who = |id: &str, parent: Option<&str>| Who { harness: "X".into(), id: id.into(), parent: parent.map(String::from), ..Default::default() };
         // one is told before its numbers are there
         h.tell(vec![("1@2".into(), 1, who("s", None)), ("3@4".into(), 1, who("c", Some("s"))), ("9@9".into(), 1, who("t", None))]);
         // something broken in the file does no harm
@@ -384,7 +404,10 @@ mod tests {
             assert_eq!((g[1].setup.clone(), h.note.clone()), (b.clone(), None));
         }
         let part = |p: Pick| h.groups(&h.tree(), &p).iter().map(|g| g.requests).collect::<Vec<_>>();
-        assert_eq!((part(Pick::Harness("X".into())), part(Pick::Only("s".into())), part(Pick::Node("c".into()))), (vec![1, 1], vec![1], vec![1]));
+        assert_eq!(
+            (part(Pick::Harness("".into(), "X".into())), part(Pick::Only("".into(), "s".into())), part(Pick::Node("".into(), "c".into()))),
+            (vec![1, 1], vec![1], vec![1])
+        );
         let n = h.groups(&Tree::default(), &Pick::All).iter().map(|g| g.requests).sum::<u64>();
         shorten(&p).unwrap();
         h = History::open(Some(p), true);

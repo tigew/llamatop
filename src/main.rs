@@ -4,11 +4,14 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("llamatop reads /proc and /sys, so it only works on Linux");
 
+mod addon;
 mod advice;
 mod cache;
 mod code;
+mod command;
 mod context;
 mod edits;
+mod far;
 mod format;
 mod gpu;
 mod guess;
@@ -33,6 +36,7 @@ mod ui;
 mod watch;
 mod who;
 
+use far::{Far, Seen};
 use ratatui::crossterm::event::{self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, Event, KeyEventKind};
 use ratatui::crossterm::style::Print;
 use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
@@ -50,7 +54,8 @@ llamatop - terminal dashboard for llama-server
 
 Usage: llamatop [OPTIONS] [URL...]
 
-Finds the llama-server processes of this machine by itself, also ones that start later.
+Finds the llama-server processes of this machine by itself, also ones that start later, and those on
+other machines that an SSH tunnel leads to (ssh -L).
 A URL (http://host:port) adds a server that runs somewhere else.
 
 Options:
@@ -64,6 +69,8 @@ Options:
       --no-notify          no notifications: answers, a server that is gone, full memory, loops (or press a)
       --no-history         do not keep the speeds of finished requests in a file (the History tab)
       --no-mouse           leave the mouse to the terminal (or press m)
+      --connect NAME       let omp, pi or kilo pass on what running commands print (writes a small add-on for it)
+      --disconnect NAME    take that add-on away again
   -h, --help               this text
   -V, --version            version
 ";
@@ -117,6 +124,10 @@ fn parse_opts(args: impl Iterator<Item = String>) -> Result<Option<Opts>, String
                 Ok(n @ 0.0..=1e6) => o.notify_after = n,
                 _ => return Err("--notify-after needs a number of seconds".into()),
             },
+            "--connect" | "--disconnect" => {
+                println!("{}", addon::set(&val(&a)?, a == "--connect")?);
+                return Ok(None);
+            }
             "--no-live" => o.no_live = true,
             "--tab" => match val("--tab")?.parse() {
                 Ok(n @ 1..=8) => o.tab = n - 1,
@@ -141,6 +152,8 @@ fn parse_opts(args: impl Iterator<Item = String>) -> Result<Option<Opts>, String
 #[derive(Default)]
 pub struct Shared {
     pub servers: Vec<Arc<Server>>,
+    /// servers on other machines, behind a tunnel
+    pub fars: Arc<Mutex<Vec<Arc<Far>>>>,
     pub gpus: Vec<gpu::Gpu>,
     pub gpu_error: Option<String>,
     pub gpu_hist: VecDeque<f32>,
@@ -162,14 +175,8 @@ fn sampler(shared: Arc<Mutex<Shared>>, api_key: Option<String>, local: bool, liv
         for s in known.iter().filter(|s| s.info.pid.is_some()) {
             let alive = found.iter().any(|&(p, st)| server::key_of(p, st) == s.info.key);
             if !alive && !s.is_stopped() {
-                s.mark_stopped();
                 procs.remove(&s.info.key);
-                // give the log reader a moment for the last lines
-                let s = s.clone();
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_secs(2));
-                    s.stop();
-                });
+                has_ended(s);
             }
         }
         for &(pid, st) in &found {
@@ -187,6 +194,8 @@ fn sampler(shared: Arc<Mutex<Shared>>, api_key: Option<String>, local: bool, liv
             g.newest = Some(s.info.key.clone());
             g.servers.push(s);
         }
+        let fars = shared.lock().unwrap().fars.lock().unwrap().clone();
+        fars.iter().for_each(|f| meet(&shared, f, api_key.as_deref(), interval, live));
         let servers = shared.lock().unwrap().servers.clone();
         for s in servers.iter().filter(|s| !s.is_stopped()) {
             s.tick(procs.entry(s.info.key.clone()).or_default(), now());
@@ -215,6 +224,50 @@ fn sampler(shared: Arc<Mutex<Shared>>, api_key: Option<String>, local: bool, liv
     }
 }
 
+/// Its process is gone.
+fn has_ended(s: &Arc<Server>) {
+    s.mark_stopped();
+    // give the log reader a moment for the last lines
+    let s = s.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(2));
+        s.stop();
+    });
+}
+
+/// Keeps the server behind a tunnel in the list, as the process that it is now.
+fn meet(shared: &Mutex<Shared>, far: &Arc<Far>, api_key: Option<&str>, interval: Duration, live: bool) {
+    let same = |s: &&Arc<Server>| s.info.base.as_ref() == Some(&far.base) || s.info.far.as_ref().is_some_and(|f| f.place == far.place);
+    let old = shared.lock().unwrap().servers.iter().find(same).cloned();
+    // one that was given by URL is taken over
+    let known = old.as_ref().filter(|s| s.info.far.as_ref().is_some_and(|f| Arc::ptr_eq(f, far)));
+    let info = match (far.look(), known) {
+        (Seen::Runs(p), k) if k.is_none_or(|k| k.is_stopped() || k.info.key != far.key(&p)) => far.info(Some(&p), api_key),
+        (Seen::Gone, Some(k)) if k.info.far_pid.is_some() => {
+            if !k.is_stopped() {
+                has_ended(k);
+            }
+            return;
+        }
+        (Seen::Gone | Seen::Unknown, None) => far.info(None, api_key),
+        _ => return,
+    };
+    let s = Server::start(info, interval, live);
+    if let Some(o) = &old {
+        s.tap.lock().unwrap().inherit(&o.tap.lock().unwrap());
+        o.stop();
+    }
+    let mut g = shared.lock().unwrap();
+    // servers on other machines do not push themselves in front
+    if g.servers.iter().all(|o| o.is_stopped()) {
+        g.newest = Some(s.info.key.clone());
+    }
+    match g.servers.iter().position(|s| same(&s)) {
+        Some(i) => g.servers[i] = s,
+        None => g.servers.push(s),
+    }
+}
+
 fn main() -> io::Result<()> {
     let o = match parse_opts(std::env::args().skip(1)) {
         Ok(Some(o)) => o,
@@ -235,13 +288,34 @@ fn main() -> io::Result<()> {
         let (s, k, local, live) = (shared.clone(), o.api_key.clone(), !o.only_urls, !o.no_live);
         thread::spawn(move || sampler(s, k, local, live, interval));
     }
+    if !o.only_urls || !o.urls.is_empty() {
+        let (fars, only) = (shared.lock().unwrap().fars.clone(), o.only_urls.then(|| o.urls.clone()));
+        let file = history::default_path().map(|p| p.with_file_name("tunnels"));
+        let write = !o.no_history && o.snapshot.is_none();
+        thread::spawn(move || far::find(fars, only, file, write));
+    }
+    if !o.no_live && o.snapshot.is_none() {
+        thread::spawn(command::announce);
+    }
     let mut app = ui::App::new(o.tab, o.interval, (!o.no_notify).then_some(o.notify_after));
     app.mouse = !o.no_mouse;
     app.local = !o.only_urls;
     let r = match o.snapshot {
         Some((w, h)) => {
             thread::sleep(Duration::from_secs(4).max(interval * 3));
+            // SSH to another machine takes a moment longer
+            let waits = || {
+                let g = shared.lock().unwrap();
+                let fars = g.fars.lock().unwrap();
+                fars.iter().any(|f| !g.servers.iter().any(|s| s.info.far.as_ref().is_some_and(|x| x.place == f.place)))
+            };
+            let late = (0..60).take_while(|_| waits()).map(|_| thread::sleep(Duration::from_millis(100))).count();
+            if late > 0 {
+                // for its numbers and its log
+                thread::sleep(Duration::from_secs(2));
+            }
             app.update(&shared);
+            app.watch(&shared);
             // the journal is read in the background
             thread::sleep(Duration::from_millis(1500));
             app.update(&shared);
@@ -256,6 +330,8 @@ fn main() -> io::Result<()> {
     };
     let servers = shared.lock().unwrap().servers.clone();
     servers.iter().for_each(|s| s.stop());
+    let fars = shared.lock().unwrap().fars.lock().unwrap().clone();
+    fars.iter().for_each(|f| f.stop());
     r
 }
 

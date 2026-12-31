@@ -75,6 +75,33 @@ fn read(d: nvml_wrapper::Device) -> Gpu {
     }
 }
 
+/// A line of nvidia-smi, with the fields that `far.sh` asks for. `procs`: memory of each process.
+pub fn from_smi(l: &str, procs: &HashMap<u32, u64>) -> Option<Gpu> {
+    let v: Vec<&str> = l.split(',').map(str::trim).collect();
+    if v.len() != 13 {
+        return None;
+    }
+    let n = |i: usize| v[i].parse::<f64>().ok();
+    let int = |i: usize| n(i).map(|x| x as u32);
+    let bits = u64::from_str_radix(v[12].trim_start_matches("0x"), 16).ok();
+    Some(Gpu {
+        name: crate::logs::sanitize(v[0]).replace("NVIDIA ", "").replace("GeForce ", ""),
+        util: int(1).unwrap_or(0),
+        mem_used: n(2).unwrap_or(0.0) as u64 * (1 << 20),
+        mem_total: n(3).unwrap_or(0.0) as u64 * (1 << 20),
+        temp: int(4),
+        power_w: n(5),
+        power_limit_w: n(6),
+        fan: int(7),
+        clock: int(8),
+        mem_clock: int(9),
+        pcie: int(10).zip(int(11)),
+        throttle: bits.and_then(|b| throttle(ThrottleReasons::from_bits_truncate(b))),
+        procs: procs.clone(),
+        ..Default::default()
+    })
+}
+
 fn throttle(r: ThrottleReasons) -> Option<(&'static str, bool)> {
     if r.contains(ThrottleReasons::HW_THERMAL_SLOWDOWN) {
         Some(("too hot, clocks halved", true))

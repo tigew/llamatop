@@ -10,6 +10,8 @@ use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Who {
+    /// the server, see `Info::place`
+    pub place: String,
     pub harness: String,
     /// the session, or the subagent if it is one
     pub id: String,
@@ -150,8 +152,13 @@ pub fn spawner<'a>(harness: &str, id: &str, text: &str, talks: impl DoubleEndedI
     })
 }
 
-/// The arguments of the calls that start subagents. One part can have several calls.
+/// The arguments of the calls that start subagents.
 fn calls(s: &str) -> Vec<Value> {
+    calls_to(s, |n| SPAWN.contains(&n))
+}
+
+/// The arguments of the calls to some tools. One part can have several calls.
+pub fn calls_to(s: &str, is: impl Fn(&str) -> bool) -> Vec<Value> {
     let mut at = 0;
     let mut v = vec![];
     for l in s.split_inclusive('\n') {
@@ -160,7 +167,7 @@ fn calls(s: &str) -> Vec<Value> {
         let name = l.split([' ', '{']).next().unwrap_or("").trim().to_lowercase();
         // some put the name of a server or group before it
         let last = name.rsplit(['.', ':']).next().unwrap_or("");
-        if SPAWN.contains(&last) {
+        if is(last) {
             let rest = s[start..].trim_start_matches(|c| c != '{' && c != '\n');
             v.extend(serde_json::Deserializer::from_str(rest).into_iter::<Value>().next().and_then(Result::ok));
         }

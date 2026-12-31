@@ -4,6 +4,7 @@
 //! idle timer (`--sleep-idle-seconds` and the like) and wakes a sleeping server. So it is polled
 //! only while something else (log, CPU use, metrics) says that the server works.
 
+use crate::far::Far;
 use crate::history::Setup;
 use crate::logs::{LogState, Req};
 use crate::system::{self, Proc, ProcSampler};
@@ -47,6 +48,19 @@ pub struct Info {
     pub start: Option<f64>,
     pub unit: Option<String>,
     pub api_key: Option<String>,
+    /// it is on another machine, behind a tunnel, and there it is this process
+    pub far: Option<Arc<Far>>,
+    pub far_pid: Option<u32>,
+}
+
+impl Info {
+    /// The same for servers that start again on the same address.
+    pub fn place(&self) -> String {
+        match &self.far {
+            Some(f) => f.place.clone(),
+            None => self.base.clone().unwrap_or(self.key.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -107,11 +121,12 @@ enum LogSource {
 impl Server {
     pub fn start(info: Info, interval: Duration, listen: bool) -> Arc<Self> {
         let live = Live { log: LogState::new(info.start), props: Value::Null, ..Default::default() };
+        let tap = Tap::new(info.place());
         let s = Arc::new(Server {
             info,
             live: Mutex::new(live),
             refresh: AtomicBool::new(false),
-            tap: Mutex::default(),
+            tap: Mutex::new(tap),
             stop: AtomicBool::new(false),
             journal: Mutex::new(None),
             helper: Mutex::new(None),
@@ -152,7 +167,10 @@ impl Server {
 
     /// Once per tick: process numbers and one point of the speed history.
     pub fn tick(&self, ps: &mut ProcSampler, now: f64) {
-        let proc = self.info.pid.and_then(|p| ps.sample(p));
+        let proc = match &self.info.far {
+            Some(f) => self.info.far_pid.and_then(|p| f.proc(p)),
+            None => self.info.pid.and_then(|p| ps.sample(p)),
+        };
         let mut l = self.live.lock().unwrap();
         l.proc = proc;
         let l = &mut *l;
@@ -388,6 +406,9 @@ impl Server {
     }
 
     fn log_loop(&self) {
+        if let Some(far) = &self.info.far {
+            return self.follow_far(far);
+        }
         let src = match self.info.pid {
             Some(pid) => find_log(pid, &self.info),
             None => LogSource::None("a server given by URL has none in reach"),
@@ -450,6 +471,28 @@ impl Server {
                 lines.remove(0);
             }
             self.feed(&lines);
+        }
+    }
+
+    fn follow_far(&self, far: &Far) {
+        let name = |n: String| self.live.lock().unwrap().log_source = n;
+        if self.info.far_pid.is_none() {
+            return name("none: its process was not found on the other machine".into());
+        }
+        name(format!("the log on {}", far.name));
+        let mut pos = None;
+        while !self.stop.load(Relaxed) {
+            far.follow(&self.info, &mut pos, &self.journal, name, |l| self.feed(&[String::from_utf8_lossy(&l).trim_end().to_string()]));
+            if let Some(mut c) = self.journal.lock().unwrap().take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            for _ in 0..50 {
+                if self.stop.load(Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 
@@ -666,7 +709,7 @@ pub fn inspect(pid: u32, ticks: u64, api_key: Option<&str>) -> Option<Info> {
     let host = arg(&args, &["--host"]).or(var("LLAMA_ARG_HOST")).unwrap_or("127.0.0.1");
     let port = arg(&args, &["--port"]).or(var("LLAMA_ARG_PORT")).unwrap_or("8080");
     let tls = arg(&args, &["--ssl-cert-file"]).or(var("LLAMA_ARG_SSL_CERT_FILE")).is_some();
-    let key = arg(&args, &["--api-key"]).or(var("LLAMA_API_KEY")).and_then(|k| k.split(',').next()).or(api_key);
+    let key = key_in(&args, &env).or(api_key);
     let unit = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok().and_then(|c| {
         let last = c.lines().find_map(|l| l.strip_prefix("0::"))?.rsplit('/').next()?.to_string();
         (last.ends_with(".service") || last.ends_with(".scope")).then_some(last)
@@ -679,6 +722,8 @@ pub fn inspect(pid: u32, ticks: u64, api_key: Option<&str>) -> Option<Info> {
         start: system::start_epoch(ticks),
         unit,
         api_key: key.map(String::from),
+        far: None,
+        far_pid: None,
         env: {
             let mut e: Vec<_> = env.iter().filter(|e| shown.iter().any(|p| e.0.starts_with(p))).cloned().collect();
             e.sort();
@@ -686,6 +731,12 @@ pub fn inspect(pid: u32, ticks: u64, api_key: Option<&str>) -> Option<Info> {
         },
         args,
     })
+}
+
+/// The first API key that the server takes.
+pub fn key_in<'a>(args: &'a [String], env: &'a [(String, String)]) -> Option<&'a str> {
+    let var = env.iter().find(|e| e.0 == "LLAMA_API_KEY").map(|e| e.1.as_str());
+    arg(args, &["--api-key"]).or(var).and_then(|k| k.split(',').next())
 }
 
 fn base_url(host: &str, port: &str, tls: bool) -> Option<String> {
@@ -707,9 +758,13 @@ pub fn remote(url: &str, api_key: Option<&str>) -> Info {
     Info { key: url.clone(), base: Some(url), api_key: api_key.map(String::from), ..Default::default() }
 }
 
-fn find_log(pid: u32, info: &Info) -> LogSource {
+pub fn log_file(info: &Info) -> Option<&str> {
     let var = |k: &str| info.env.iter().find(|e| e.0 == k).map(|e| e.1.as_str());
-    if let Some(f) = arg(&info.args, &["--log-file"]).or(var("LLAMA_LOG_FILE")).or(var("LLAMA_ARG_LOG_FILE")) {
+    arg(&info.args, &["--log-file"]).or(var("LLAMA_LOG_FILE")).or(var("LLAMA_ARG_LOG_FILE"))
+}
+
+fn find_log(pid: u32, info: &Info) -> LogSource {
+    if let Some(f) = log_file(info) {
         let cwd = fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
         return LogSource::File(cwd.join(f));
     }

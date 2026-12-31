@@ -34,27 +34,32 @@ pub struct SysSampler {
 
 impl SysSampler {
     pub fn sample(&mut self) -> Sys {
-        let mut s = Sys { cores: std::thread::available_parallelism().map_or(1, |n| n.get()), ..Default::default() };
-        if let Ok(stat) = fs::read_to_string("/proc/stat") {
-            let v: Vec<u64> = stat.lines().next().unwrap_or("").split_whitespace().skip(1).take(8).filter_map(|x| x.parse().ok()).collect();
-            if v.len() >= 5 {
-                let (total, idle) = (v.iter().sum::<u64>(), v[3] + v[4]);
-                if let Some((t0, i0)) = self.last {
-                    let dt = total.saturating_sub(t0) as f64;
-                    if dt > 0.0 {
-                        s.cpu_pct = (100.0 * (1.0 - idle.saturating_sub(i0) as f64 / dt)).clamp(0.0, 100.0);
-                    }
-                }
-                self.last = Some((total, idle));
-            }
-        }
-        let mem = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        s.mem_total = kib(&mem, "MemTotal:");
-        s.mem_avail = kib(&mem, "MemAvailable:");
-        s.swap_total = kib(&mem, "SwapTotal:");
-        s.swap_free = kib(&mem, "SwapFree:");
-        s.load1 = fs::read_to_string("/proc/loadavg").ok().and_then(|l| l.split(' ').next()?.parse().ok()).unwrap_or(0.0);
+        let file = |f: &str| fs::read_to_string(f).unwrap_or_default();
+        let mut s = self.of(&file("/proc/stat"), &file("/proc/meminfo"), &file("/proc/loadavg"));
+        s.cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         s.cpu_temp = cpu_temp();
+        s
+    }
+
+    /// From the texts of /proc/stat, /proc/meminfo and /proc/loadavg.
+    pub fn of(&mut self, stat: &str, mem: &str, load: &str) -> Sys {
+        let mut s = Sys::default();
+        let v: Vec<u64> = stat.lines().next().unwrap_or("").split_whitespace().skip(1).take(8).filter_map(|x| x.parse().ok()).collect();
+        if v.len() >= 5 {
+            let (total, idle) = (v.iter().sum::<u64>(), v[3] + v[4]);
+            if let Some((t0, i0)) = self.last {
+                let dt = total.saturating_sub(t0) as f64;
+                if dt > 0.0 {
+                    s.cpu_pct = (100.0 * (1.0 - idle.saturating_sub(i0) as f64 / dt)).clamp(0.0, 100.0);
+                }
+            }
+            self.last = Some((total, idle));
+        }
+        s.mem_total = kib(mem, "MemTotal:");
+        s.mem_avail = kib(mem, "MemAvailable:");
+        s.swap_total = kib(mem, "SwapTotal:");
+        s.swap_free = kib(mem, "SwapFree:");
+        s.load1 = load.split(' ').next().and_then(|l| l.parse().ok()).unwrap_or(0.0);
         s
     }
 }
@@ -80,14 +85,18 @@ fn ticks() -> f64 {
 }
 
 /// Fields of /proc/<pid>/stat from the 3rd on. The 2nd (the name) can hold spaces and brackets.
-fn stat_fields(pid: u32) -> Option<Vec<String>> {
-    let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+fn stat_fields(s: &str) -> Option<Vec<String>> {
     Some(s[s.rfind(')')? + 1..].split_whitespace().map(String::from).collect())
 }
 
 /// Start in clock ticks since boot. With the pid it names one process for good.
 pub fn start_ticks(pid: u32) -> Option<u64> {
-    stat_fields(pid)?.get(19)?.parse().ok()
+    ticks_in(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// The same from the text of /proc/<pid>/stat.
+pub fn ticks_in(stat: &str) -> Option<u64> {
+    stat_fields(stat)?.get(19)?.parse().ok()
 }
 
 pub fn start_epoch(start_ticks: u64) -> Option<f64> {
@@ -103,19 +112,25 @@ pub struct ProcSampler {
 
 impl ProcSampler {
     pub fn sample(&mut self, pid: u32) -> Option<Proc> {
-        let f = stat_fields(pid)?;
-        let cpu_s = (f.get(11)?.parse::<f64>().ok()? + f.get(12)?.parse::<f64>().ok()?) / ticks();
-        let st = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
         // unreadable for a process of another user
         let io = fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
+        self.of(&stat, &status, &io)
+    }
+
+    /// From the texts of the files of the same names.
+    pub fn of(&mut self, stat: &str, st: &str, io: &str) -> Option<Proc> {
+        let f = stat_fields(stat)?;
+        let cpu_s = (f.get(11)?.parse::<f64>().ok()? + f.get(12)?.parse::<f64>().ok()?) / ticks();
         let read: u64 = io.lines().find_map(|l| l.strip_prefix("read_bytes: ")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
         let now = std::time::Instant::now();
         let mut p = Proc {
-            rss: kib(&st, "VmRSS:"),
-            anon: kib(&st, "RssAnon:"),
-            file: kib(&st, "RssFile:") + kib(&st, "RssShmem:"),
-            swap: kib(&st, "VmSwap:"),
-            threads: kib(&st, "Threads:") / 1024,
+            rss: kib(st, "VmRSS:"),
+            anon: kib(st, "RssAnon:"),
+            file: kib(st, "RssFile:") + kib(st, "RssShmem:"),
+            swap: kib(st, "VmSwap:"),
+            threads: kib(st, "Threads:") / 1024,
             ..Default::default()
         };
         if let Some((t0, c0, r0)) = self.last {

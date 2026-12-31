@@ -1,6 +1,6 @@
 [package]
 name = "llamatop"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Terminal dashboard for llama-server (llama.cpp): speed, slots, requests, GPU and logs"
@@ -10,6 +10,12 @@ keywords = ["llama-cpp", "llama-server", "llm", "monitoring", "tui"]
 categories = ["command-line-utilities"]
 exclude = ["/docs"]
 default-run = "llamatop"
+
+[lib]
+name = "llamatop_copy"
+path = "src/copy.rs"
+crate-type = ["cdylib"]
+doc = false
 
 [dependencies]
 base64 = "0.22"

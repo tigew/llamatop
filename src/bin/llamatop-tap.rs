@@ -4,6 +4,8 @@
 //! small so that it can be read in one go, because every program of the user can start it:
 //! - It takes a process id, not an address. The process must be a llama-server whose sockets the
 //!   caller may already inspect: one of the caller's own (or any, for root).
+//! - For a server on another machine it can be an SSH process with a tunnel instead, also one of the
+//!   caller's own. Then the port of the tunnel must be given, and only that one is read.
 //! - Only packets from or to an address that this server itself listens on are passed on.
 //! - The privilege is given up as soon as the socket is open.
 //! - It ends when the server stops listening or when nobody reads its output.
@@ -35,9 +37,14 @@ const CHECK: Duration = Duration::from_secs(1);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let pid: u32 = match args.as_slice() {
-        [p] if p.parse::<u32>().is_ok() => p.parse().unwrap(),
-        _ => fail(2, "usage: llamatop-tap PID\nPasses on the network packets of one of your llama-server processes. Meant to be started by llamatop."),
+    let numbers: Option<Vec<u32>> = args.iter().map(|a| a.parse().ok()).collect();
+    let (pid, port) = match numbers.as_deref() {
+        Some([pid]) => (*pid, None),
+        Some([pid, port @ 1..=65535]) => (*pid, Some(*port as u16)),
+        _ => fail(
+            2,
+            "usage: llamatop-tap PID [PORT]\nPasses on the network packets of one of your llama-server processes, or of an SSH tunnel to one. Meant to be started by llamatop.",
+        ),
     };
     let r = Ring::open();
     // nothing below needs a privilege, and nothing below runs with one
@@ -47,7 +54,7 @@ fn main() {
         Err(e) if e.raw_os_error() == Some(libc::EPERM) => fail(NO_PERMISSION, "no permission to read network packets"),
         Err(e) => fail(1, &format!("cannot read network packets: {e}")),
     };
-    let mut own = match Listening::of(pid) {
+    let mut own = match Listening::of(pid, port) {
         Ok(l) => l,
         Err(e) => fail(NO_SERVER, &e),
     };
@@ -76,7 +83,7 @@ fn main() {
     let mut at = 0;
     loop {
         if checked.elapsed() >= CHECK {
-            match Listening::of(pid) {
+            match Listening::of(pid, port) {
                 // the kernel filter is fixed, so other ports need a new start
                 Ok(l) if l.ports() == ports => own = l,
                 _ => return,
@@ -125,11 +132,15 @@ fn wanted(own: &Listening, loopback: bool, outgoing: bool, p: &[u8]) -> bool {
 struct Listening(Vec<(IpAddr, u16, bool)>);
 
 impl Listening {
-    fn of(pid: u32) -> Result<Self, String> {
+    /// `port`: only this one of them.
+    fn of(pid: u32, port: Option<u16>) -> Result<Self, String> {
         let comm = fs::read_to_string(format!("/proc/{pid}/comm")).map_err(|_| "the server has ended")?;
-        if !["llama-server", "llama"].contains(&comm.trim()) {
+        // a tunnel can lead to anything, so it must be said which one
+        let known = ["llama-server", "llama"].contains(&comm.trim()) || comm.trim() == "ssh" && port.is_some();
+        if !known {
             return Err(format!("process {pid} is not a llama-server"));
         }
+        let only = port;
         // the kernel lets only the owner (and root) follow these links
         let closed = "the server belongs to another user, or has more rights than you";
         let fds = fs::read_dir(format!("/proc/{pid}/fd")).map_err(|_| closed)?;
@@ -145,7 +156,7 @@ impl Listening {
                 if let [_, local, _, "0A", _, _, _, _, _, inode, ..] = f[..]
                     && let Some((ip, port)) = address(local)
                 {
-                    v.push((ip, port, mine.contains(inode)));
+                    v.push((ip, port, mine.contains(inode) && only.is_none_or(|o| o == port)));
                 }
             }
         }

@@ -7,6 +7,7 @@ A terminal dashboard for [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `l
 - **Nothing to set up.** It finds running servers by itself and reads their address, flags and log from the process.
 - **It only watches.** Only GET requests are sent, and an idle server is left alone so that it can go to sleep.
 - **The text itself.** What a server reads, thinks and writes right now, without a server setting or a slowdown (needs a permission once).
+- **All your servers.** Those of this machine and those behind an SSH tunnel, side by side, each with its own hardware and log.
 - **Every request.** Tokens, cache hits, wait, speed, draft acceptance and result, taken from the server log.
 
 ## Install
@@ -16,8 +17,8 @@ Linux only. GPU numbers need an NVIDIA card; everything else works without one.
 **Ready-made binary** for x86_64 (glibc 2.28 or newer, such as Debian 10 or Ubuntu 20.04):
 
 ```sh
-curl -L https://github.com/tigew/llamatop/releases/download/v0.5.0/llamatop-v0.5.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
-install -Dm755 -t ~/.local/bin llamatop-v0.5.0-*/llamatop llamatop-v0.5.0-*/llamatop-tap
+curl -L https://github.com/tigew/llamatop/releases/download/v0.7.0/llamatop-v0.7.0-x86_64-unknown-linux-gnu.tar.gz | tar xz
+install -Dm755 -t ~/.local/bin llamatop-v0.7.0-*/llamatop llamatop-v0.7.0-*/llamatop-tap
 ```
 
 **From source**, with Rust 1.89 or newer and a C compiler:
@@ -30,8 +31,10 @@ cargo install --locked --git https://github.com/tigew/llamatop
 
 ```sh
 llamatop                          # the servers of this machine, also ones that start later
+ssh -N -L 8093:127.0.0.1:8080 box # a tunnel to another machine: its server is found by itself, too
 llamatop http://host:8080         # also watch a server somewhere else
 llamatop -k KEY http://host:8080  # a server that wants an API key (or set LLAMA_API_KEY)
+llamatop --connect omp            # show the output of commands that oh-my-pi runs (also: pi, kilo)
 llamatop --snapshot               # print one picture as text and exit
 llamatop --help                   # all options
 ```
@@ -50,7 +53,7 @@ llamatop --help                   # all options
 | Key | |
 |---|---|
 | `1`-`8`, `Tab`, `gt` `gT` | switch the tab |
-| `h` `l`, `←` `→` | switch the server |
+| `h` `l`, `←` `→` | switch the server; on the Live, Context and Runs tabs also all of them together |
 | `j` `k`, `↑` `↓`, `Ctrl-e` `Ctrl-y` | scroll by a line |
 | `Ctrl-d` `Ctrl-u` | scroll by half a page |
 | `Ctrl-f` `Ctrl-b`, `PgDn` `PgUp` | scroll by a page |
@@ -83,6 +86,28 @@ requests and the keys in the last line can be clicked. On the Live tab the right
 
 ![The Requests tab: totals and a table of every request](docs/requests.png)
 
+## Servers on other machines
+
+![Two servers at once: the tree with a layer for each server, and the text of both](docs/servers.png)
+
+If an SSH tunnel leads to a llama-server (`ssh -L`), for example on a rented machine, llamatop finds it and shows it beside the local ones.
+There is nothing to set up. The tree then begins with the servers: `All servers` shows the text, the runs and the history of all of them
+together, and a line below it only that one. The Overview tab lists them all and shows the details of the chosen one.
+
+- **The text** comes from this end of the tunnel. So it has what programs on this machine send, not what others send to that server.
+  The numbers count everything.
+- **The graphics card, memory, processes and the log** come over a second SSH connection with the settings of the tunnel. A small script
+  ([far.sh](src/far.sh)) reads them every 2 seconds. Nothing is installed or written there. It needs a login without a password prompt.
+- **When the server runs on another port** than the tunnel leads to, for example for a test, it is shown all the same, through a tunnel that
+  llamatop opens for itself. The Live tab then has its progress instead of its text, as that does not come through this machine.
+- **To see the text of everybody** who uses that server, also of programs on its own machine, start it with the add-on
+  `libllamatop_copy.so` from the release: copy the file there and put `LD_PRELOAD=/path/to/libllamatop_copy.so` before the command. It
+  needs no permission, so it works in rented containers. It passes a copy of what the server receives and sends to llamatop, through a
+  socket in `/tmp/llamatop-<user id>` that only the user of the server can open, and SSH. Nothing is stored. A reader that is too slow is cut
+  off, so the server never waits. Without a reader it does nothing. In a test it made no difference to the speed. Not for HTTPS.
+- **When the connection drops** the server stays in the list as `no answer`, and comes back by itself.
+- `-R` tunnels and other kinds of forwarding are not found. A server given by URL works as before, with its speed and slots only.
+
 ## The Live tab
 
 ![The Live tab: an edit of a file as a diff, while the model writes it](docs/live.png)
@@ -97,10 +122,10 @@ and again after each update of it:
 sudo setcap cap_net_raw=ep ~/.local/bin/llamatop-tap    # or ~/.cargo/bin/llamatop-tap
 ```
 
-Any program you run can start the helper, so it is limited: it takes the process id of a llama-server that you own, passes on only
-the packets of that server's own address, and gives up the permission once its socket is open. The text stays in memory.
+Any program you run can start the helper, so it is limited: it takes the process id of a llama-server that you own, or of your SSH process
+with a tunnel and the port of that tunnel. It passes on only the packets of that address, and gives up the permission once its socket is open. The text stays in memory.
 
-- Only for servers on this machine that you own, and only plain HTTP.
+- Only for servers on this machine that you own or at the end of your SSH tunnel, and only plain HTTP.
 - A request that began before llamatop did is shown from that moment on, without its prompt.
 - The place in the prompt is an estimate, and only shown if one prompt is read at a time and the log is in reach.
 - An answer that is not streamed shows up when it is finished.
@@ -115,11 +140,32 @@ the packets of that server's own address, and gives up the permission once its s
 - Edits are shown as a diff while the model writes them: old lines in red, new ones in green, with line numbers and the changed words
   marked. It knows the patches of oh-my-pi and Codex, unified diffs, and calls with an old and a new text. The old lines come from what
   the model was shown of the file, so they are missing if it never read that part.
+- When a program runs a command for the model, its output shows up in a box below the call while the command is running, see
+  [Output of running commands](#output-of-running-commands).
 - Pictures are shown: those sent to the model, and those a text links to by a full path. They are sharp in terminals with the kitty
   graphics protocol (Konsole, kitty, Ghostty) and made of coloured blocks elsewhere, also in tmux. Pictures on the web are only loaded
   after you press `i`, because an address written by a model can carry data out.
 - The text is one long scroll. A request that repeats an earlier conversation adds only its new messages. A long block runs by at a
   speed the eye can follow; `↑` looks back at it, up to 200 requests or 8 MB of text.
+
+### Output of running commands
+
+![A command at work, with the last lines of what it prints](docs/command.png)
+
+llama-server only sees what a command printed after the command is done. So llamatop looks for it on this machine, where the program runs:
+
+| Program | Output while it runs |
+|---|---|
+| Claude Code, OpenCode | yes, from the file they write it to |
+| oh-my-pi, Pi, Kilo | after `llamatop --connect omp` (or `pi`, `kilo`) and a new start of the program |
+| Codex and others | no: the box is one line with the command and how long it has been running |
+
+`--connect` writes one small file into the folder for extensions of that program (`~/.omp/agent/extensions/llamatop.ts`,
+`~/.pi/agent/extensions/llamatop.ts`, `~/.config/kilo/plugin/llamatop.js`), and `--disconnect` removes it. The add-on passes the output on
+through `$XDG_RUNTIME_DIR/llamatop`, a folder in memory that only you can read, does so only while llamatop is open, and deletes it when the
+command is done. The output of the others is in a pipe. llamatop never reads from one, as the program would then miss that text.
+
+A program on another machine shows only that it asked for the command, and when.
 
 ## The tree: who is asking
 
@@ -130,7 +176,8 @@ sessions, and the subagents in those. Each line says what is going on there: wai
 running tools between two requests, or for how long it has been quiet. Choose a line, and the tab shows only that part, from everything down
 to one subagent. A session with subagents has a line `main agent` for itself without them.
 
-- Only what goes through this server is in it, not sessions that use another model.
+- With several servers it begins with a line for each of them.
+- Only what goes through these servers is in it, not sessions that use another model.
 - Claude Code, Codex, OpenCode and Kilo say in each request which session and subagent it is from. oh-my-pi names the session, and its
   subagents are found by the words of the `task` call that started them. Pi and Hermes name nothing, so their requests are put together by the
   conversation they go on with. Two subagents that are started with the same words can then be mixed up.
@@ -196,12 +243,14 @@ takes it: kitty and Ghostty do, Konsole does not.
 
 ## Where the data comes from
 
+- **Servers on other machines**: your SSH processes, `ssh -G`, and SSH itself.
 - **Servers**: `/proc`. A server of another user can be seen, but its environment and log cannot be read.
 - **Requests**: the server log, found through the process: `--log-file`, a redirected file, or the systemd journal.
   A server that writes to a terminal or a pipe has no request list; start it with `--log-file`.
 - **Slots**: `GET /slots`.
 - **Totals since the start**: `GET /metrics`, only if the server runs with `--metrics`.
 - **Live text**: the network traffic of the server, through `llamatop-tap`.
+- **Output of commands**: the files of the program that runs them, or its add-on. See [above](#output-of-running-commands).
 - **History**: the request list, or without a log the numbers at the end of each answer.
 - **GPU**: NVML, the library behind `nvidia-smi`.
 
@@ -220,6 +269,8 @@ that long to show up. `r` reads them at once.
 
 - `~/.local/share/llamatop/history.jsonl`: for each finished request the time, token counts and speeds, with the name of the model and the
   flags of the server, and the name of the program with the ids of its session and subagent. No text, no addresses, no folders, no keys. `--no-history` keeps it from being written or read.
+- `~/.local/share/llamatop/tunnels`: SSH host and port of each tunnel that led to a llama-server, to know it again while that is off.
+- An add-on for oh-my-pi, Pi or Kilo, when you run `--connect`.
 - A conversation, when you press `S`. Only you can read the file.
 
 ## Limits

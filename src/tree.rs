@@ -54,11 +54,33 @@ impl State {
 pub enum Pick {
     #[default]
     All,
-    Harness(String),
+    /// all of one server; the others begin with the server too
+    Server(String),
+    Harness(String, String),
     /// a session or subagent, with the subagents below it
-    Node(String),
+    Node(String, String),
     /// without them
-    Only(String),
+    Only(String, String),
+}
+
+impl Pick {
+    pub fn server(&self) -> Option<&str> {
+        match self {
+            Pick::All => None,
+            Pick::Server(p) | Pick::Harness(p, _) | Pick::Node(p, _) | Pick::Only(p, _) => Some(p),
+        }
+    }
+}
+
+/// A server, as the first layer of the tree. It is only there if there are several.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub id: String,
+    pub name: String,
+    /// its graphics card
+    pub about: String,
+    /// what it does
+    pub state: (String, Color),
 }
 
 /// One request, as far as the tree cares.
@@ -74,6 +96,7 @@ pub struct Item<'a> {
 
 #[derive(Debug)]
 struct Node {
+    place: String,
     harness: String,
     id: String,
     parent: Option<String>,
@@ -90,7 +113,9 @@ struct Node {
 #[derive(Default, Debug)]
 pub struct Tree {
     nodes: Vec<Node>,
-    at: HashMap<String, usize>,
+    /// server, id -> node
+    at: HashMap<String, HashMap<String, usize>>,
+    places: Vec<Place>,
     /// (node, the nodes below it), the newest first
     kids: HashMap<usize, Vec<usize>>,
     tops: Vec<usize>,
@@ -100,7 +125,7 @@ impl Tree {
     pub fn new<'a>(items: impl Iterator<Item = Item<'a>>) -> Self {
         let mut t = Tree::default();
         for i in items {
-            let n = t.node(&i.who.id, &i.who.harness, i.start);
+            let n = t.node(&i.who.place, &i.who.id, &i.who.harness, i.start);
             let n = &mut t.nodes[n];
             n.parent = n.parent.take().or(i.who.parent.clone());
             if !i.title.is_empty() && (n.title.is_empty() || n.rank <= 1 && i.rank > n.rank) {
@@ -117,14 +142,14 @@ impl Tree {
         }
         for i in 0..t.nodes.len() {
             // the parent may have been there before anybody looked
-            if let Some(p) = t.nodes[i].parent.clone().filter(|p| !t.at.contains_key(p)) {
-                let (h, start) = (t.nodes[i].harness.clone(), t.nodes[i].start);
-                let p = t.node(&p, &h, start);
+            if let Some(p) = t.nodes[i].parent.clone().filter(|p| t.find(&t.nodes[i].place, p).is_none()) {
+                let (at, h, start) = (t.nodes[i].place.clone(), t.nodes[i].harness.clone(), t.nodes[i].start);
+                let p = t.node(&at, &p, &h, start);
                 t.nodes[p].end = t.nodes[i].end;
             }
         }
         for i in 0..t.nodes.len() {
-            let up = t.nodes[i].parent.as_ref().and_then(|p| t.at.get(p)).copied();
+            let up = t.nodes[i].parent.as_ref().and_then(|p| t.find(&t.nodes[i].place, p));
             match up.filter(|_| !t.in_circles(i)) {
                 Some(p) => t.kids.entry(p).or_default().push(i),
                 None => t.tops.push(i),
@@ -135,9 +160,20 @@ impl Tree {
         t
     }
 
-    fn node(&mut self, id: &str, harness: &str, start: f64) -> usize {
-        *self.at.entry(id.to_string()).or_insert_with(|| {
+    /// The same with the servers, in this order.
+    pub fn with(mut self, places: Vec<Place>) -> Self {
+        self.places = places;
+        self
+    }
+
+    fn find(&self, place: &str, id: &str) -> Option<usize> {
+        self.at.get(place)?.get(id).copied()
+    }
+
+    fn node(&mut self, place: &str, id: &str, harness: &str, start: f64) -> usize {
+        *self.at.entry(place.to_string()).or_default().entry(id.to_string()).or_insert_with(|| {
             self.nodes.push(Node {
+                place: place.to_string(),
                 harness: harness.to_string(),
                 id: id.to_string(),
                 parent: None,
@@ -154,13 +190,13 @@ impl Tree {
     }
 
     fn in_circles(&self, i: usize) -> bool {
-        self.above(&self.nodes[i].id, None).count() >= DEEPEST
+        self.above(&self.nodes[i].place, &self.nodes[i].id, None).count() >= DEEPEST
     }
 
     /// The ids from this one up to its session. `parent` is for one that is not in the tree yet.
-    fn above<'a>(&'a self, id: &'a str, parent: Option<&'a str>) -> impl Iterator<Item = &'a str> {
+    fn above<'a>(&'a self, place: &'a str, id: &'a str, parent: Option<&'a str>) -> impl Iterator<Item = &'a str> {
         let up = move |x: &&'a str| {
-            let known = self.at.get(*x).and_then(|&i| self.nodes[i].parent.as_deref());
+            let known = self.find(place, x).and_then(|i| self.nodes[i].parent.as_deref());
             known.or(parent.filter(|_| *x == id))
         };
         std::iter::successors(Some(id), up).take(DEEPEST)
@@ -169,21 +205,23 @@ impl Tree {
     pub fn covers(&self, p: &Pick, w: &Who) -> bool {
         match p {
             Pick::All => true,
-            Pick::Harness(h) => *h == w.harness,
-            Pick::Only(id) => *id == w.id,
-            Pick::Node(id) => self.above(&w.id, w.parent.as_deref()).any(|x| x == id),
+            Pick::Server(p) => *p == w.place,
+            Pick::Harness(p, h) => (p, h) == (&w.place, &w.harness),
+            Pick::Only(p, id) => (p, id) == (&w.place, &w.id),
+            Pick::Node(p, id) => *p == w.place && self.above(&w.place, &w.id, w.parent.as_deref()).any(|x| x == id),
         }
     }
 
     /// The titles that are known, for a tree that has none.
-    pub fn titles(&self) -> impl Iterator<Item = (&str, &str)> {
+    pub fn titles(&self) -> impl Iterator<Item = (&str, &str)> + Clone {
         self.nodes.iter().filter(|n| !n.title.is_empty()).map(|n| (n.id.as_str(), n.title.as_str()))
     }
 
     pub fn name_all<'a>(&mut self, titles: impl Iterator<Item = (&'a str, &'a str)>) {
-        for (id, t) in titles {
-            if let Some(&i) = self.at.get(id) {
-                self.nodes[i].title = t.to_string();
+        let titles: HashMap<&str, &str> = titles.collect();
+        for n in &mut self.nodes {
+            if let Some(t) = titles.get(n.id.as_str()) {
+                n.title = t.to_string();
             }
         }
     }
@@ -191,9 +229,10 @@ impl Tree {
     fn has(&self, p: &Pick) -> bool {
         match p {
             Pick::All => true,
-            Pick::Harness(h) => self.nodes.iter().any(|n| n.harness == *h),
-            Pick::Node(id) => self.at.contains_key(id),
-            Pick::Only(id) => self.at.get(id).is_some_and(|i| self.kids.contains_key(i)),
+            Pick::Server(p) => self.places.iter().any(|x| x.id == *p),
+            Pick::Harness(p, h) => self.nodes.iter().any(|n| (&n.place, &n.harness) == (p, h)),
+            Pick::Node(p, id) => self.find(p, id).is_some(),
+            Pick::Only(p, id) => self.find(p, id).is_some_and(|i| self.kids.contains_key(&i)),
         }
     }
 
@@ -210,8 +249,9 @@ impl Tree {
     pub fn name(&self, p: &Pick, now: f64) -> String {
         match p {
             Pick::All => "whole system".into(),
-            Pick::Harness(h) => h.clone(),
-            Pick::Node(id) | Pick::Only(id) => self.at.get(id).map_or("a session".into(), |&i| self.label(i, now)),
+            Pick::Server(p) => self.places.iter().find(|x| x.id == *p).map_or("a server".into(), |x| x.name.clone()),
+            Pick::Harness(_, h) => h.clone(),
+            Pick::Node(p, id) | Pick::Only(p, id) => self.find(p, id).map_or("a session".into(), |i| self.label(i, now)),
         }
     }
 
@@ -238,31 +278,71 @@ impl Tree {
         };
         let many = |n: usize| if n > 0 { (format!("{n} busy"), GEN) } else { (String::new(), DIM) };
         let sum = |v: &[usize]| v.iter().map(|&i| self.busy(i, 0)).sum::<usize>();
-        let mut out = vec![Row { pick: Pick::All, depth: 0, open: None, label: "Whole system".into(), state: None, right: many(sum(&self.tops)) }];
-        let mut names: Vec<&String> = self.nodes.iter().map(|n| &n.harness).collect();
-        names.sort();
-        names.dedup();
-        for h in names {
-            let mine: Vec<usize> = self.tops.iter().copied().filter(|&i| self.nodes[i].harness == *h).collect();
-            if mine.is_empty() {
-                continue;
-            }
-            let pick = Pick::Harness(h.clone());
+        let layer = self.places.len() > 1;
+        let label = if layer { "All servers" } else { "Whole system" };
+        let mut out = vec![Row { pick: Pick::All, depth: 0, open: None, label: label.into(), state: None, right: many(sum(&self.tops)) }];
+        if !layer {
+            let mut all: Vec<&String> = self.nodes.iter().map(|n| &n.place).collect();
+            all.sort();
+            all.dedup();
+            all.iter().for_each(|p| self.programs(&mut out, p, 0, side, now, &many, &ago));
+            return out;
+        }
+        for p in &self.places {
+            let pick = Pick::Server(p.id.clone());
+            let has = self.nodes.iter().any(|n| n.place == p.id);
             let open = side.is_open(&pick);
-            let n = many(sum(&mine));
-            let right = if n.0.is_empty() { (mine.len().to_string(), DIM) } else { n };
-            out.push(Row { pick, depth: 0, open: Some(open), label: h.clone(), state: None, right });
+            out.push(Row {
+                pick,
+                depth: 0,
+                open: has.then_some(open),
+                label: if p.about.is_empty() { p.name.clone() } else { format!("{} · {}", p.name, p.about) },
+                state: None,
+                right: p.state.clone(),
+            });
             if open {
-                mine.iter().for_each(|&i| self.add(&mut out, i, 1, side, now, &ago));
+                self.programs(&mut out, &p.id, 1, side, now, &many, &ago);
             }
         }
         out
     }
 
+    /// The programs that use one server, with what is below them.
+    #[allow(clippy::too_many_arguments)]
+    fn programs(
+        &self,
+        out: &mut Vec<Row>,
+        place: &str,
+        depth: usize,
+        side: &Side,
+        now: f64,
+        many: &dyn Fn(usize) -> (String, Color),
+        ago: &dyn Fn(f64) -> String,
+    ) {
+        let sum = |v: &[usize]| v.iter().map(|&i| self.busy(i, 0)).sum::<usize>();
+        let mut names: Vec<&String> = self.nodes.iter().filter(|n| n.place == place).map(|n| &n.harness).collect();
+        names.sort();
+        names.dedup();
+        for h in names {
+            let mine: Vec<usize> = self.tops.iter().copied().filter(|&i| self.nodes[i].harness == *h && self.nodes[i].place == place).collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let pick = Pick::Harness(place.to_string(), h.clone());
+            let open = side.is_open(&pick);
+            let n = many(sum(&mine));
+            let right = if n.0.is_empty() { (mine.len().to_string(), DIM) } else { n };
+            out.push(Row { pick, depth, open: Some(open), label: h.clone(), state: None, right });
+            if open {
+                mine.iter().for_each(|&i| self.add(out, i, depth + 1, side, now, ago));
+            }
+        }
+    }
+
     fn add(&self, out: &mut Vec<Row>, i: usize, depth: usize, side: &Side, now: f64, ago: &dyn Fn(f64) -> String) {
         let n = &self.nodes[i];
         let kids = self.kids.get(&i).filter(|_| depth < DEEPEST);
-        let pick = Pick::Node(n.id.clone());
+        let pick = Pick::Node(n.place.clone(), n.id.clone());
         let own = |s: State| {
             let (t, c) = s.look();
             if s == State::Idle { (ago(n.end), DIM) } else { (t.to_string(), c) }
@@ -278,7 +358,7 @@ impl Tree {
         };
         out.push(Row { pick, depth, open, label: self.label(i, now), state: Some(state), right });
         if let Some(kids) = kids.filter(|_| open == Some(true)) {
-            let pick = Pick::Only(n.id.clone());
+            let pick = Pick::Only(n.place.clone(), n.id.clone());
             out.push(Row { pick, depth: depth + 1, open: None, label: "main agent".into(), state: Some(n.state), right: own(n.state) });
             kids.iter().for_each(|&k| self.add(out, k, depth + 1, side, now, ago));
         }
@@ -330,7 +410,7 @@ impl Side {
     }
 
     fn is_open(&self, p: &Pick) -> bool {
-        let closed = self.folded && matches!(p, Pick::Harness(_));
+        let closed = self.folded && matches!(p, Pick::Harness(..));
         closed == self.turned.contains(p)
     }
 
@@ -347,8 +427,8 @@ impl Side {
         if gone {
             self.pick = match std::mem::take(&mut self.pick) {
                 // its subagents are gone, but it is still there
-                Pick::Only(id) if self.tree.at.contains_key(&id) => Pick::Node(id),
-                _ => Pick::All,
+                Pick::Only(p, id) if self.tree.find(&p, &id).is_some() => Pick::Node(p, id),
+                p => p.server().map(|s| Pick::Server(s.to_string())).filter(|p| self.tree.has(p)).unwrap_or_default(),
             };
         }
         gone
@@ -471,7 +551,7 @@ mod tests {
     use super::*;
 
     fn who(h: &str, id: &str, parent: Option<&str>) -> Who {
-        Who { harness: h.into(), id: id.into(), parent: parent.map(String::from) }
+        Who { harness: h.into(), id: id.into(), parent: parent.map(String::from), ..Default::default() }
     }
 
     fn tree(v: &[(Who, &str, usize, f64, State)]) -> Tree {
@@ -526,35 +606,35 @@ mod tests {
         let all = [who("Claude Code", "s1", None), who("Claude Code", "a2", Some("a1")), who("Codex", "t1", None), who("Claude Code", "new", Some("a1"))];
         let n = |p: Pick| all.iter().map(|w| t.covers(&p, w)).collect::<Vec<_>>();
         assert_eq!(n(Pick::All), [true; 4]);
-        assert_eq!(n(Pick::Harness("Codex".into())), [false, false, true, false]);
-        assert_eq!(n(Pick::Node("s1".into())), [true, true, false, true]);
-        assert_eq!(n(Pick::Only("s1".into())), [true, false, false, false]);
-        assert_eq!(n(Pick::Node("a1".into())), [false, true, false, true]);
+        assert_eq!(n(Pick::Harness("".into(), "Codex".into())), [false, false, true, false]);
+        assert_eq!(n(Pick::Node("".into(), "s1".into())), [true, true, false, true]);
+        assert_eq!(n(Pick::Only("".into(), "s1".into())), [true, false, false, false]);
+        assert_eq!(n(Pick::Node("".into(), "a1".into())), [false, true, false, true]);
     }
 
     #[test]
     fn keys_and_clicks_choose_and_fold() {
         let mut s = Side { tree: sample(), ..Default::default() };
         s.go(Step::By(3), 100.0);
-        assert_eq!(s.pick, Pick::Node("s1".into()));
+        assert_eq!(s.pick, Pick::Node("".into(), "s1".into()));
         s.go(Step::By(1), 100.0);
-        assert_eq!(s.pick, Pick::Only("s1".into()));
+        assert_eq!(s.pick, Pick::Only("".into(), "s1".into()));
         s.go(Step::Out, 100.0);
         s.go(Step::Out, 100.0);
-        assert_eq!((s.pick.clone(), text(&mut s).contains("look around")), (Pick::Node("s1".into()), false));
+        assert_eq!((s.pick.clone(), text(&mut s).contains("look around")), (Pick::Node("".into(), "s1".into()), false));
         s.go(Step::In, 100.0);
         assert!(text(&mut s).contains("look around"));
         s.go(Step::Out, 100.0);
         s.go(Step::Out, 100.0);
-        assert_eq!(s.pick, Pick::Harness("Claude Code".into()));
+        assert_eq!(s.pick, Pick::Harness("".into(), "Claude Code".into()));
         s.go(Step::Last, 100.0);
-        assert_eq!(s.pick, Pick::Node("t1".into()));
+        assert_eq!(s.pick, Pick::Node("".into(), "t1".into()));
         // the arrow of Codex hides what is chosen, so Codex is chosen then
         let y = text(&mut s).lines().position(|l| l.contains("Codex")).unwrap() as u16 + 1;
         s.click(1, y, 100.0);
-        assert_eq!((s.pick.clone(), text(&mut s).contains("a child")), (Pick::Harness("Codex".into()), false));
+        assert_eq!((s.pick.clone(), text(&mut s).contains("a child")), (Pick::Harness("".into(), "Codex".into()), false));
         s.click(8, 3, 100.0);
-        assert_eq!(s.pick, Pick::Node("s2".into()));
+        assert_eq!(s.pick, Pick::Node("".into(), "s2".into()));
         s.click(8, 15, 100.0);
         assert!(s.set(Tree::default()) && s.pick == Pick::All);
         s.go(Step::Out, 1.0);
@@ -577,6 +657,6 @@ mod tests {
         let t = tree(&[(who("x", "a", Some("b")), "a", 2, 1.0, State::Idle), (who("x", "b", Some("a")), "b", 2, 2.0, State::Write)]);
         let mut s = Side { tree: t, ..Default::default() };
         assert!(text(&mut s).contains("1 busy"));
-        assert!(!s.tree.covers(&Pick::Node("c".into()), &who("x", "a", Some("b"))));
+        assert!(!s.tree.covers(&Pick::Node("".into(), "c".into()), &who("x", "a", Some("b"))));
     }
 }

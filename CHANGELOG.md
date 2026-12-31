@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.0 - 2026-12-31
+
+- Servers on other machines: an SSH tunnel to a llama-server is found by itself, and the server is shown beside the local ones, with its
+  text, graphics card, memory, processes and log. Nothing has to be installed there. It is also found if it runs on another port than the
+  tunnel leads to, then without its text.
+- `libllamatop_copy.so`: a llama-server on another machine that is started with it (`LD_PRELOAD`) passes on the text of all its requests,
+  also of those that do not go through the tunnel. For rented containers, where network traffic cannot be read.
+- With several servers the tree begins with a line for each of them, and the Live, Context, Runs and History tabs can show all of them
+  together. The Overview tab lists them all.
+- The helper `llamatop-tap` has changed, as it can read an SSH tunnel now. It needs `sudo setcap` once more.
+- Live tab: a command that the model runs shows what it prints while it is running, in a box with the last lines and the time. This works at
+  once for Claude Code and OpenCode, and for oh-my-pi, Pi and Kilo after `llamatop --connect omp` (or `pi`, `kilo`). For Codex and others it
+  shows the command and how long it has been running.
+
 ## 0.6.0 - 2026-12-30
 
 - A tree at the left of the Live, Context, Runs and History tabs: programs, their sessions, and the subagents in those, each with what it is

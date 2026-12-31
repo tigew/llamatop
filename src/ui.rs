@@ -2,16 +2,17 @@
 
 use crate::Shared;
 use crate::advice::{self, Facts, Level, Tip};
-use crate::gpu::Gpu;
+use crate::command::Watcher;
+use crate::far::Machine;
 use crate::history::{Group, Setup};
 use crate::live::{Feed, Move, Take, sign_at};
 use crate::logs::{Line as LogLine, Req, Totals};
 use crate::runs::{self, Book, Places};
 use crate::server::{self, Health, Info, Slot};
 use crate::starts::{self, Report, Start};
-use crate::system::{Proc, Sys};
+use crate::system::Proc;
 use crate::tap::{End, Kind, Note, Talk};
-use crate::tree::{self, Pick, Side};
+use crate::tree::{self, Pick, Place, Side};
 use crate::watch::{self, Look, Notice, Watch};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::prelude::*;
@@ -62,18 +63,25 @@ struct ServerView {
     proc: Option<Proc>,
     gen_hist: VecDeque<f32>,
     prompt_hist: VecDeque<f32>,
-    note: Note,
-    talks: Vec<Arc<Talk>>,
+    /// the hardware of another machine that it runs on, or why that is not known
+    machine: Option<Result<Machine, String>>,
     offloaded: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
 struct View {
     servers: Vec<ServerView>,
-    gpus: Vec<Gpu>,
-    gpu_error: Option<String>,
-    gpu_hist: VecDeque<f32>,
-    sys: Sys,
+    /// the same servers for the tree
+    places: Vec<Place>,
+    /// the text of what is chosen in the tree, of all servers, and whether it can be read
+    talks: Vec<Arc<Talk>>,
+    note: Note,
+    /// servers whose text cannot be read while that of others can
+    deaf: Vec<String>,
+    /// servers whose text goes another way
+    mute: Vec<String>,
+    /// this machine
+    machine: Machine,
     now: f64,
     /// the history, only while its tab is open, and where it is kept
     past: Vec<Group>,
@@ -130,6 +138,7 @@ enum Click {
     Row(usize),
     /// a request of the chosen run
     Step(u64),
+    Server(usize),
 }
 
 /// rows for one step of the wheel, and columns to the side
@@ -138,14 +147,16 @@ const SIDE: isize = 8;
 
 pub struct App {
     view: View,
+    /// what the commands print that the answers asked for
+    commands: Arc<Watcher>,
     selected: Option<String>,
     tab: usize,
     /// on the last tabs, from Context on, this is the chosen row
     scroll: [usize; 8],
     /// the request that is chosen on the Context tab, None for the newest one
     chosen: Option<u64>,
-    /// the requests on each address, put together to runs; the chosen run and request, None for the newest
-    books: HashMap<String, Book>,
+    /// all requests, put together to runs; the chosen run and request, None for the newest
+    book: Book,
     run: Option<u64>,
     step: Option<u64>,
     places: Places,
@@ -184,7 +195,7 @@ pub struct App {
     tree_on: bool,
     /// the keys move in the tree
     in_tree: bool,
-    /// requests with text on the selected server, also those that the tree leaves out
+    /// requests with text, also those that the tree leaves out
     all_talks: usize,
     zoom: usize,
     interval: f64,
@@ -217,7 +228,7 @@ impl App {
             tab,
             scroll: [0; 8],
             chosen: None,
-            books: HashMap::new(),
+            book: Book::default(),
             run: None,
             step: None,
             places: Places::default(),
@@ -243,6 +254,7 @@ impl App {
             tree_on: true,
             in_tree: false,
             all_talks: 0,
+            commands: Default::default(),
             zoom: 0,
             interval,
             paused: false,
@@ -263,10 +275,12 @@ impl App {
         let sys = sh.sys.clone();
         drop(sh);
         let mut looks = vec![];
+        let mut calls = vec![];
         let mut loops = HashMap::new();
         for s in &servers {
             let l = s.live.lock().unwrap();
-            let mut k = Look { key: s.info.key.clone(), model: model_name(&s.info, &l.props), ..Default::default() };
+            let place = s.info.far.as_ref().map_or(String::new(), |f| format!(" on {}", f.name));
+            let mut k = Look { key: s.info.key.clone(), model: model_name(&s.info, &l.props) + &place, ..Default::default() };
             let gone = l.since.is_some_and(|t| t.elapsed().as_secs_f64() > GONE);
             match &l.health {
                 // somebody stopped it, or a service that does so when it is idle
@@ -294,6 +308,7 @@ impl App {
                 };
                 done = t.talks.iter().filter(|t| last(t)).filter_map(of).collect();
             }
+            calls.extend(crate::command::calls(number_of(&s.info.place()), t.talks.iter()));
             for (id, how) in watch::loops(&Vec::from_iter(t.talks.iter().cloned())) {
                 let start = t.talks.iter().find(|t| t.id == id).map_or(0.0, |t| t.start);
                 k.loops.push((format!("{id} {start:.3}"), how.clone()));
@@ -303,6 +318,7 @@ impl App {
             looks.push(k);
         }
         self.loops = loops;
+        self.commands.ask(calls);
         // the memory of a machine without a model on it is not our business
         let mut memory = vec![];
         if servers.iter().zip(&looks).any(|(s, k)| k.up && s.info.pid.is_some()) {
@@ -334,13 +350,16 @@ impl App {
             self.selected = newest;
         }
         let servers = sh.servers.clone();
-        let (gpus, gpu_error, gpu_hist, sys) = (sh.gpus.clone(), sh.gpu_error.clone(), sh.gpu_hist.clone(), sh.sys.clone());
+        let machine = Machine { gpus: sh.gpus.clone(), gpu_error: sh.gpu_error.clone(), gpu_hist: sh.gpu_hist.clone(), sys: sh.sys.clone() };
+        let was = self.index().map(|i| self.view.servers[i].info.place());
         if self.tab == PAST {
             let mut t = sh.history.tree();
-            for b in self.books.values() {
-                t.name_all(b.tree(crate::now()).titles());
-            }
-            self.sides[1].set(t);
+            t.name_all(self.book.tree(crate::now()).titles());
+            let places = sh.history.places().into_iter().map(|p| {
+                let known = self.view.places.iter().find(|x| x.id == p).map(|x| x.name.clone());
+                Place { name: known.unwrap_or_else(|| name_of_place(&p)), id: p, about: String::new(), state: (String::new(), DIM) }
+            });
+            self.sides[1].set(t.with(places.collect()));
         }
         let side = &self.sides[1];
         let past = match self.tab {
@@ -351,19 +370,19 @@ impl App {
         let (place, past_note) = (sh.history.place(), sh.history.note.clone());
         drop(sh);
         let now = crate::now();
-        let views = servers
+        let mut views: Vec<ServerView> = servers
             .iter()
             .map(|s| {
                 let l = s.live.lock().unwrap();
-                let book = self.books.entry(book_of(&s.info)).or_default();
+                let place = s.info.place();
                 let reqs: Vec<&Req> = l.log.done.iter().chain(l.log.active.values()).collect();
                 let t = s.tap.lock().unwrap();
-                book.update(&s.info.key, t.talks.iter(), &reqs, t.note == Note::On, now);
+                self.book.update(&s.info.key, &place, t.talks.iter(), &reqs, t.note == Note::On, now);
                 drop(t);
                 if l.health == Health::Stopped {
-                    book.stopped(now);
+                    self.book.stopped(&place, now);
                 }
-                if !l.log_source.starts_with("journal") && !l.log.starts.starts.is_empty() {
+                if s.info.far.is_none() && !l.log_source.starts_with("journal") && !l.log.starts.starts.is_empty() {
                     let pid = s.info.pid.unwrap_or(0);
                     let own = l.log.starts.starts.iter().map(|x| Start { pid, ..x.clone() }).collect();
                     self.seen.insert(s.info.key.clone(), own);
@@ -388,35 +407,85 @@ impl App {
                     proc: l.proc.clone(),
                     gen_hist: l.gen_hist.clone(),
                     prompt_hist: l.prompt_hist.clone(),
-                    note: Note::default(),
-                    talks: vec![],
+                    machine: s.info.far.as_ref().map(|f| f.machine()),
                     offloaded: l.log.offloaded,
                 }
             })
             .collect();
         let starts = self.starts(now);
-        self.view = View { servers: views, gpus, gpu_error, gpu_hist, sys, now, past, place, past_note, starts };
+        // this machine first, whatever starts again
+        views.sort_by_key(|s| s.info.pid.is_none());
+        let places = places(&views, &machine);
+        let (talks, note) = (std::mem::take(&mut self.view.talks), self.view.note.clone());
+        let (deaf, mute) = (std::mem::take(&mut self.view.deaf), std::mem::take(&mut self.view.mute));
+        self.view = View { servers: views, places, talks, note, deaf, mute, machine, now, past, place, past_note, starts };
         if self.index().is_none() {
-            self.selected = self.view.servers.first().map(|s| s.info.key.clone());
+            // the same one after a new start, or any
+            let same = was.and_then(|p| self.view.servers.iter().find(|s| s.info.place() == p));
+            self.selected = same.or(self.view.servers.first()).map(|s| s.info.key.clone());
         }
-        let senders: Vec<_> = self.books.values_mut().flat_map(Book::senders).collect();
+        let senders = self.book.senders();
         if !senders.is_empty() {
             shared.lock().unwrap().history.tell(senders);
         }
         self.look_again();
     }
 
-    /// Makes the tree of the selected server, and applies what is chosen in it.
+    /// Makes the tree of all servers, and applies what is chosen in it.
     fn look_again(&mut self) {
-        let Some(i) = self.index() else { return };
-        let key = book_of(&self.view.servers[i].info);
-        let Some(b) = self.books.get_mut(&key) else { return };
         let side = &mut self.sides[0];
-        if side.set(b.tree(self.view.now)) {
+        if side.set(self.book.tree(self.view.now).with(self.view.places.clone())) {
             self.feed.restart();
         }
-        b.show(&side.tree, &side.pick);
+        self.book.show(&side.tree, &side.pick);
         self.feed.only = (side.pick != Pick::All).then(|| side.tree.name(&side.pick, self.view.now));
+        // the other tabs go along with the tree
+        if let Some(p) = side.pick.server()
+            && let Some(s) = self.view.servers.iter().find(|s| s.info.place() == p)
+        {
+            self.selected = Some(s.info.key.clone());
+        }
+    }
+
+    /// All servers together are on the screen.
+    fn whole(&self) -> bool {
+        self.view.servers.len() > 1 && [LIVE, CONTEXT, RUNS].contains(&self.tab) && self.sides[0].pick == Pick::All
+    }
+
+    /// The names of the servers, by place, if there are several.
+    fn names(&self) -> HashMap<String, String> {
+        let p = &self.view.places;
+        p.iter().filter(|_| p.len() > 1).map(|p| (p.id.clone(), p.name.clone())).collect()
+    }
+
+    /// The next server, or the one before. Where the tree is, all of them together come before the first.
+    fn switch(&mut self, right: bool, shared: &Mutex<Shared>) {
+        let n = self.view.servers.len();
+        let Some(i) = self.index().filter(|_| n > 1) else { return };
+        let all = [LIVE, CONTEXT, RUNS].contains(&self.tab);
+        let (count, at) = if all { (n + 1, if self.whole() { 0 } else { i + 1 }) } else { (n, i) };
+        let to = if right { (at + 1) % count } else { (at + count - 1) % count };
+        match if all { to.checked_sub(1) } else { Some(to) } {
+            None => self.show_server(None, shared),
+            Some(j) => self.show_server(Some(j), shared),
+        }
+    }
+
+    fn show_server(&mut self, i: Option<usize>, shared: &Mutex<Shared>) {
+        // the tree stays as it is if it shows everything and is not on the screen
+        let tree = [LIVE, CONTEXT, RUNS].contains(&self.tab);
+        if let Some(i) = i {
+            self.selected = Some(self.view.servers[i].info.key.clone());
+        }
+        if tree || self.sides[0].pick != Pick::All {
+            self.sides[0].pick = i.map_or(Pick::All, |i| Pick::Server(self.view.servers[i].info.place()));
+        }
+        let past = self.scroll[PAST];
+        self.scroll = [0; 8];
+        (self.scroll[PAST], self.chosen, self.run, self.step) = (past, None, None, None);
+        self.feed.restart();
+        self.look_again();
+        self.take_talks(shared);
     }
 
     /// The number of the tree beside this tab.
@@ -449,26 +518,50 @@ impl App {
         // also while the screen is held still
         self.take_talks(shared);
         if self.paused && self.tab == LIVE {
-            let v = &self.view.servers[self.index().unwrap()];
-            self.feed.advance(&v.talks, None, Instant::now());
+            self.feed.advance(&self.view.talks, None, Instant::now());
         }
     }
 
-    /// The text of the selected server, of what is chosen in the tree.
+    /// The text of what is chosen in the tree. Returns how far the prompt is read, if that is clear.
     fn take_talks(&mut self, shared: &Mutex<Shared>) -> Option<f64> {
-        let i = self.index()?;
+        self.index()?;
         let servers = shared.lock().unwrap().servers.clone();
-        let s = servers.iter().find(|s| Some(&s.info.key) == self.selected.as_ref())?;
-        let t = s.tap.lock().unwrap();
-        let v = &mut self.view.servers[i];
-        v.note = t.note.clone();
-        v.talks = t.talks.iter().cloned().collect();
-        drop(t);
-        // this looks at all of them
-        let part = read_part(v);
-        self.all_talks = v.talks.len();
+        if servers.is_empty() {
+            return None;
+        }
         let side = &self.sides[0];
-        v.talks.retain(|t| side.tree.covers(&side.pick, &t.who));
+        let (mut talks, mut notes) = (vec![], vec![]);
+        for s in &servers {
+            let t = s.tap.lock().unwrap();
+            talks.extend(t.talks.iter().cloned());
+            let place = s.info.place();
+            if side.pick.server().is_none_or(|p| p == place) {
+                notes.push((place, t.note.clone()));
+            }
+        }
+        talks.sort_by(|a, b| a.start.total_cmp(&b.start));
+        self.all_talks = talks.len();
+        let reads = |t: &&Arc<Talk>| t.end.is_none() && t.first.is_none();
+        let reading: Vec<String> = talks.iter().filter(reads).map(|t| t.who.place.clone()).collect();
+        talks.retain(|t| side.tree.covers(&side.pick, &t.who));
+        let mut shown = talks.iter().filter(reads);
+        // it must be clear which request of the log it is
+        let one = shown.next().filter(|_| shown.next().is_none()).map(|t| &t.who.place).filter(|p| reading.iter().filter(|r| r == p).count() == 1);
+        let part = one.and_then(|p| read_part(self.view.servers.iter().find(|s| s.info.place() == *p)?));
+        let v = &mut self.view;
+        v.talks = talks;
+        let on = notes.iter().any(|n| n.1 == Note::On);
+        let why = |n: &Note| match n {
+            Note::NeedsGrant(_) => Some("the helper needs its permission".to_string()),
+            Note::Off(t) => Some(t.clone()),
+            _ => None,
+        };
+        let name = |p: &str| v.places.iter().find(|x| x.id == p).map_or(p.to_string(), |x| x.name.clone());
+        v.deaf = notes.iter().filter(|_| on).filter_map(|(p, n)| Some(format!("{}: its text cannot be read. {}", name(p), why(n)?))).collect();
+        v.mute = notes.iter().filter(|n| n.1 == Note::Elsewhere).map(|n| n.0.clone()).collect();
+        let first = |f: fn(&Note) -> bool| notes.iter().find(|n| f(&n.1));
+        let note = first(|n| *n == Note::On).or(first(|n| matches!(n, Note::NeedsGrant(_)))).or(notes.first());
+        v.note = note.map(|n| n.1.clone()).unwrap_or_default();
         part
     }
 
@@ -519,13 +612,9 @@ impl App {
         starts::report(&starts::merge(&j.list, self.seen.values().flatten()), now)
     }
 
-    fn book(&self) -> Option<&Book> {
-        self.books.get(&book_of(&self.view.servers[self.index()?].info))
-    }
-
     /// Another request of the chosen run, `n` further.
     fn go_step(&mut self, n: isize) {
-        let Some(runs) = self.book().map(Book::runs) else { return };
+        let runs = self.book.runs();
         let Some(r) = runs.get(self.scroll[RUNS]) else { return };
         let i = runs::chosen_step(r, self.step).0.saturating_add_signed(n).min(r.steps.len() - 1);
         // a run that goes on is followed at its end
@@ -535,12 +624,9 @@ impl App {
 
     /// The chosen request with its text.
     fn show_step(&mut self) {
-        let talk = self.book().and_then(|b| {
-            let runs = b.runs();
-            runs::chosen_step(runs.get(self.scroll[RUNS])?, self.step).1.talk
-        });
+        let talk = self.book.runs().get(self.scroll[RUNS]).and_then(|r| runs::chosen_step(r, self.step).1.talk);
         match talk {
-            Some(id) if self.index().is_some_and(|i| self.view.servers[i].talks.iter().any(|t| t.id == id)) => {
+            Some(id) if self.view.talks.iter().any(|t| t.id == id) => {
                 self.tab = LIVE;
                 self.feed.show(id);
             }
@@ -556,19 +642,23 @@ impl App {
         self.tab == LIVE && !self.paused
     }
 
-    /// Only the text of the selected server, and only while it is on the screen: this runs often.
+    /// Only the text, and only while it is on the screen: this runs often.
     pub fn update_live(&mut self, shared: &Mutex<Shared>) {
         let shown = [LIVE, CONTEXT, RUNS].contains(&self.tab) && !self.paused;
-        let Some(i) = self.index().filter(|_| shown) else { return };
+        if self.index().is_none() || !shown {
+            return;
+        }
         let part = self.take_talks(shared);
         self.view.now = crate::now();
-        let v = &self.view.servers[i];
-        let key = &v.info.key;
-        self.feed.loops = self.loops.iter().filter(|l| l.0.0 == *key).map(|l| (l.0.1, l.1.clone())).collect();
+        let v = &self.view;
+        // no two requests have the same number, whatever server they are for
+        self.feed.runs = v.servers.iter().flat_map(|s| self.commands.runs(number_of(&s.info.place()))).collect();
+        self.feed.loops = self.loops.iter().map(|l| (l.0.1, l.1.clone())).collect();
+        self.feed.names = self.names();
         if self.tab == LIVE {
             self.feed.advance(&v.talks, part, Instant::now());
         } else if self.tab == RUNS {
-            let n = self.run.and_then(|id| self.book()?.runs().iter().position(|r| r.id == id));
+            let n = self.run.and_then(|id| self.book.runs().iter().position(|r| r.id == id));
             self.scroll[RUNS] = n.unwrap_or(0);
         } else if let Some(n) = self.chosen.and_then(|id| v.talks.iter().rev().position(|t| t.id == id)) {
             // new requests come before it
@@ -644,7 +734,7 @@ impl App {
     }
 
     fn talks(&self) -> &[Arc<Talk>] {
-        self.index().map_or(&[], |i| &self.view.servers[i].talks)
+        &self.view.talks
     }
 
     fn copy(&mut self, what: Take) {
@@ -660,9 +750,9 @@ impl App {
     /// The conversation on the screen as a file.
     fn save(&mut self) {
         let t = if self.tab == LIVE { self.feed.talk(self.talks()) } else { self.talks().iter().rev().nth(self.scroll[CONTEXT]) };
-        let r = match (t, self.index()) {
-            (Some(t), Some(i)) => {
-                let s = &self.view.servers[i];
+        let server = t.and_then(|t| self.view.servers.iter().find(|s| s.info.place() == t.who.place));
+        let r = match (t, server) {
+            (Some(t), Some(s)) => {
                 let model = model_name(&s.info, &s.props);
                 crate::save::write(&crate::save::markdown(t, &model), &model, t.start)
                     .map(|p| format!("Saved to {}", crate::save::short(&p)))
@@ -748,6 +838,7 @@ impl App {
                 // the second click opens it
                 Click::Step(id) if self.step == Some(id) => self.show_step(),
                 Click::Step(id) => self.step = Some(id),
+                Click::Server(i) => self.show_server(Some(i), shared),
                 Click::Key(k) => return self.key(k.into(), shared),
             }
         } else {
@@ -778,8 +869,8 @@ impl App {
 
     fn go(&mut self, m: Move) {
         if self.tab == LIVE {
-            if let Some(i) = self.index() {
-                self.feed.go(m, &self.view.servers[i].talks);
+            if self.index().is_some() {
+                self.feed.go(m, &self.view.talks);
             }
             return;
         }
@@ -808,7 +899,7 @@ impl App {
 
     /// Row `n` of the list on this tab.
     fn choose(&mut self, n: usize) {
-        let runs: Vec<u64> = if self.tab == RUNS { self.book().map_or(vec![], |b| b.runs().iter().map(|r| r.id).collect()) } else { vec![] };
+        let runs: Vec<u64> = if self.tab == RUNS { self.book.runs().iter().map(|r| r.id).collect() } else { vec![] };
         let rows = match self.tab {
             PAST => self.view.past.len(),
             RUNS => runs.len(),
@@ -864,18 +955,7 @@ impl App {
                 sh.servers.iter().for_each(|s| s.refresh.store(true, Relaxed));
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
-                let n = self.view.servers.len();
-                if let Some(i) = self.index().filter(|_| n > 1) {
-                    let right = matches!(code, KeyCode::Right | KeyCode::Char('l'));
-                    let j = if right { (i + 1) % n } else { (i + n - 1) % n };
-                    self.selected = Some(self.view.servers[j].info.key.clone());
-                    let past = self.scroll[PAST];
-                    self.scroll = [0; 8];
-                    (self.scroll[PAST], self.chosen, self.run, self.step) = (past, None, None, None);
-                    self.feed = Feed::default();
-                    self.sides[0] = Side::default();
-                    self.look_again();
-                }
+                self.switch(matches!(code, KeyCode::Right | KeyCode::Char('l')), shared);
             }
             _ => {}
         }
@@ -956,8 +1036,19 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.bar = None;
     app.sign = Rect::ZERO;
     let idx = app.index();
+    let whole = app.whole();
     let mut alerts = idx.map_or(vec![], |i| alerts(&app.view, &app.view.servers[i]));
-    let circles = app.loops.iter().filter(|l| Some(&l.0.0) == app.selected.as_ref()).max_by_key(|l| l.0.1);
+    if whole {
+        alerts = vec![];
+        for (s, p) in app.view.servers.iter().zip(&app.view.places) {
+            alerts.extend(self::alerts(&app.view, s).into_iter().map(|(c, t)| (c, format!("{}: {t}", p.name))));
+        }
+        alerts.sort_by_key(|x| x.0 != BAD);
+    }
+    if [LIVE, CONTEXT, RUNS].contains(&app.tab) {
+        alerts.extend(app.view.deaf.iter().map(|t| (WARN, t.clone())));
+    }
+    let circles = app.loops.iter().filter(|l| whole || Some(&l.0.0) == app.selected.as_ref()).max_by_key(|l| l.0.1);
     alerts.extend(circles.map(|l| (WARN, format!("the model seems to repeat itself: {}", l.1))));
     alerts.extend(app.view.past_note.iter().map(|n| (WARN, format!("history: {n}"))));
     let n_alerts = (alerts.len() as u16).min(3);
@@ -984,7 +1075,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             let [a, b] = Layout::vertical([Constraint::Min(5), Constraint::Length(8)]).areas(body);
             let t = "\n\nNo llama-server runs on this machine.\nIt shows up here as soon as one starts.\n\nFor a server elsewhere: llamatop http://host:port";
             f.render_widget(Paragraph::new(t).alignment(Alignment::Center).fg(DIM), a);
-            draw_hardware(f, b, &app.view, None);
+            draw_hardware(f, b, &app.view.machine, None);
         }
         Some(i) => match app.tab {
             0 => draw_overview(f, body, app, i),
@@ -992,35 +1083,47 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             2 => draw_log(f, body, app, i),
             CONFIG => draw_config(f, body, app, i),
             RUNS => {
-                let book = app.books.get(&book_of(&app.view.servers[i].info));
-                app.scroll[RUNS] = app.scroll[RUNS].min(book.map_or(0, |b| b.runs().len()).saturating_sub(1));
-                let listens = app.view.servers[i].note == Note::On;
-                app.places = runs::draw(f, body, book, app.scroll[RUNS], app.step, listens, app.view.now);
+                let count = app.book.runs().len();
+                app.scroll[RUNS] = app.scroll[RUNS].min(count.saturating_sub(1));
+                let listens = app.view.note == Note::On;
+                app.places = runs::draw(f, body, &app.book, &app.names(), app.scroll[RUNS], app.step, listens, app.view.now);
                 app.bar = app.places.bar;
                 let (rows, from) = app.places.runs;
                 app.page = rows.height as usize;
-                let n = book.map_or(0, |b| b.runs().len()).saturating_sub(from);
+                let n = count.saturating_sub(from);
                 rows_to_click(&mut app.clicks, Rect { height: rows.height.min(n as u16), ..rows }, from);
                 app.clicks.extend(app.places.steps.iter().map(|s| (s.0, Click::Step(s.1))));
             }
-            CONTEXT if app.view.servers[i].talks.iter().any(|t| t.prompt.is_some()) => {
-                let s = &app.view.servers[i];
-                app.scroll[CONTEXT] = app.scroll[CONTEXT].min(s.talks.len() - 1);
+            CONTEXT if app.view.talks.iter().any(|t| t.prompt.is_some()) => {
+                let talks = &app.view.talks;
+                app.scroll[CONTEXT] = app.scroll[CONTEXT].min(talks.len() - 1);
+                let place = &talks[talks.len() - 1 - app.scroll[CONTEXT]].who.place;
+                let s = app.view.servers.iter().find(|s| s.info.place() == *place).unwrap_or(&app.view.servers[i]);
                 let n_ctx = s.slots.first().map(|s| s.n_ctx).filter(|&n| n > 0).or(s.props["default_generation_settings"]["n_ctx"].as_u64()).unwrap_or(0);
-                let (bar, rows, from) = crate::context::draw(f, body, &s.talks, app.scroll[CONTEXT], n_ctx);
+                let (bar, rows, from) = crate::context::draw(f, body, talks, app.scroll[CONTEXT], n_ctx);
                 (app.bar, app.page) = (bar, rows.height as usize);
                 rows_to_click(&mut app.clicks, rows, from);
             }
-            LIVE | CONTEXT if app.view.servers[i].talks.is_empty() && app.all_talks > 0 => {
+            LIVE | CONTEXT if app.view.talks.is_empty() && app.all_talks > 0 && app.view.note != Note::Elsewhere => {
                 let t = "\n The text of this part of the tree is not kept any more.\n The Runs and History tabs still have its numbers.";
                 let title = if app.tab == LIVE { "Live" } else { "Context" };
                 f.render_widget(Paragraph::new(t).fg(DIM).wrap(Wrap { trim: false }).block(panel(title.bold())), body);
             }
-            CONTEXT => crate::live::explain_to(f, body, "Context", &app.view.servers[i].note),
+            CONTEXT => crate::live::explain_to(f, body, "Context", &app.view.note),
             _ => {
-                let s = &app.view.servers[i];
                 (app.feed.sharp, app.feed.cell) = (app.sharp, app.cell);
-                app.feed.draw(f, body, &s.note, &s.talks, app.view.now);
+                // at least the progress of those without text
+                let mut body = body;
+                for (s, p) in app.view.servers.iter().zip(&app.view.places).filter(|x| app.view.mute.contains(&x.1.id)) {
+                    let h = s.slots.len().clamp(1, 4) as u16 + 3;
+                    if body.height < h + 8 {
+                        break;
+                    }
+                    let [text, slots] = Layout::vertical([Constraint::Min(0), Constraint::Length(h)]).areas(body);
+                    draw_slots(f, slots, s, Some(&p.name), app.view.now);
+                    body = text;
+                }
+                app.feed.draw(f, body, &app.view.note, &app.view.talks, app.view.now);
                 app.bar = app.feed.bar;
                 app.sign = app.feed.sign;
             }
@@ -1036,9 +1139,53 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
-/// Servers that start again on the same address share a book.
-fn book_of(i: &Info) -> String {
-    i.base.clone().unwrap_or(i.key.clone())
+/// The hardware that a server runs on.
+fn hardware(v: &View, s: &ServerView) -> Machine {
+    match &s.machine {
+        None => v.machine.clone(),
+        Some(Ok(m)) => m.clone(),
+        Some(Err(why)) => Machine { gpu_error: Some(why.clone()), ..Default::default() },
+    }
+}
+
+/// The servers as the first layer of the tree.
+fn places(servers: &[ServerView], machine: &Machine) -> Vec<Place> {
+    let own = servers.iter().filter(|s| s.info.pid.is_some()).count();
+    let twice = |n: &str| servers.iter().filter(|s| s.info.far.as_ref().is_some_and(|f| f.name == n)).count() > 1;
+    let card = |m: &Machine| m.gpus.iter().map(|g| g.name.clone()).collect::<Vec<_>>().join(" + ");
+    servers
+        .iter()
+        .map(|s| {
+            let (name, about) = match (&s.info.far, s.info.pid) {
+                (Some(f), _) => {
+                    let name = if twice(&f.name) { format!("{} {}", f.name, f.place.trim_start_matches("ssh:")) } else { f.name.clone() };
+                    (name, s.machine.as_ref().and_then(|m| Some(card(m.as_ref().ok()?))).unwrap_or_default())
+                }
+                (_, Some(_)) => {
+                    let port = s.info.base.as_ref().filter(|_| own > 1).and_then(|b| b.rsplit(':').next());
+                    (port.map_or("This machine".into(), |p| format!("This machine :{p}")), card(machine))
+                }
+                _ => (name_of_place(&s.info.place()), String::new()),
+            };
+            let (now, reads) = (s.gen_hist.back().copied().unwrap_or(0.0), s.prompt_hist.back().copied().unwrap_or(0.0));
+            let (text, c) = state(s);
+            let state = match text {
+                "working" if now > 0.0 => (format!("{} t/s", speed(now as f64)), GEN),
+                "working" if reads > 0.0 => ("reading".into(), PROMPT),
+                _ => (text.to_string(), if c == OK { DIM } else { c }),
+            };
+            Place { id: s.info.place(), name, about, state }
+        })
+        .collect()
+}
+
+/// For a server that is not there now.
+fn name_of_place(p: &str) -> String {
+    match p.strip_prefix("ssh:") {
+        Some(h) => h.rsplit_once(':').map_or(h, |x| x.0).rsplit('@').next().unwrap_or(h).to_string(),
+        None if p.is_empty() => "This machine".into(),
+        None => p.split_once("://").map_or(p, |x| x.1).to_string(),
+    }
 }
 
 fn rows_to_click(clicks: &mut Vec<(Rect, Click)>, rows: Rect, from: usize) {
@@ -1093,7 +1240,25 @@ fn draw_head(f: &mut Frame, a: Rect, app: &mut App, idx: Option<usize>) {
         l1.push(" PAUSED ".fg(Color::Black).bg(WARN));
     }
     let mut lines = vec![Line::from(l1)];
-    if let Some(i) = idx {
+    if app.whole() {
+        let v = &app.view;
+        let busy = v.servers.iter().any(|s| state(s).0 == "working");
+        let mut l = vec![Span::raw(" ● ").fg(if busy { GEN } else { OK }), "All servers".bold(), "   ".into()];
+        let t = format!("◀ all {} together ▶", v.servers.len());
+        let (x, w) = (a.x + l.iter().map(Span::width).sum::<usize>() as u16, Span::raw(&t).width() as u16);
+        app.clicks.push((Rect::new(x, a.y + 1, w / 2, 1), Click::Key(KeyCode::Left)));
+        app.clicks.push((Rect::new(x + w / 2, a.y + 1, w - w / 2, 1), Click::Key(KeyCode::Right)));
+        l.push(t.fg(WARN));
+        lines.push(l.into());
+        let mut l: Vec<Span> = vec!["  ".into()];
+        for p in &v.places {
+            l.push(format!(" {} ", p.name).fg(DIM));
+            l.push(p.state.0.clone().fg(p.state.1));
+            l.push("  ·".fg(DIM));
+        }
+        l.pop();
+        lines.push(l.into());
+    } else if let Some(i) = idx {
         let s = &app.view.servers[i];
         let (st, c) = state(s);
         let mut l = vec![Span::raw(" ● ").fg(c), Span::raw(st).fg(c).bold()];
@@ -1113,11 +1278,19 @@ fn draw_head(f: &mut Frame, a: Rect, app: &mut App, idx: Option<usize>) {
         }
         lines.push(Line::from(l));
         let mut p = vec![];
+        if app.view.servers.len() > 1 {
+            p.extend(app.view.places.get(i).map(|p| p.name.clone()));
+        }
         p.extend(s.info.base.clone());
         if let (Some(t), true) = (s.info.start, s.health != Health::Stopped) {
             p.push(format!("up {}", dur(app.view.now - t)));
         }
-        p.extend(s.info.pid.map(|p| format!("pid {p}")));
+        p.extend(s.info.pid.or(s.info.far_pid).map(|p| format!("pid {p}")));
+        p.extend(s.info.far.as_ref().map(|f| match crate::server::arg(&s.info.args, &["--port"]) {
+            // the address is that of a tunnel of llamatop, which says nothing to the user
+            Some(port) if s.info.base.as_ref() != Some(&f.base) => format!("port {port} there, through SSH to {}", f.host),
+            _ => format!("through SSH to {}", f.host),
+        }));
         p.extend(s.info.unit.clone());
         p.extend(s.props["model_ftype"].as_str().map(crate::logs::sanitize));
         p.extend(s.props["build_info"].as_str().map(|b| format!("build {}", crate::logs::sanitize(b))));
@@ -1126,14 +1299,18 @@ fn draw_head(f: &mut Frame, a: Rect, app: &mut App, idx: Option<usize>) {
     f.render_widget(Paragraph::new(lines), a);
 }
 
+/// A short name of a server, for the commands.
+fn number_of(key: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+}
+
 /// How far the prompt is read, 0 to 1. Only known if it is clear which slot has this request.
 fn read_part(s: &ServerView) -> Option<f64> {
-    let reading = s.talks.iter().filter(|t| t.end.is_none() && t.first.is_none()).count();
     let mut with = s.active.iter().filter(|r| r.progress.is_some_and(|p| p < 1.0));
-    match (reading, with.next(), with.next()) {
-        (1, Some(r), None) => r.progress,
-        _ => None,
-    }
+    with.next().filter(|_| with.next().is_none())?.progress
 }
 
 fn draw_foot(f: &mut Frame, a: Rect, app: &mut App) {
@@ -1264,7 +1441,47 @@ pub fn panel<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
 
 // ---------------------------------------------------------------- overview
 
+/// One line for each server.
+fn draw_servers(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
+    let v = &app.view;
+    let wide = a.width >= 110;
+    let rows = v.servers.iter().zip(&v.places).enumerate().map(|(n, (s, p))| {
+        let m = hardware(v, s);
+        let g = m.gpus.first();
+        let row = Row::new(vec![
+            Line::from(vec![" ● ".fg(state(s).1), p.name.clone().bold()]),
+            p.about.clone().into(),
+            p.state.0.clone().fg(p.state.1).into(),
+            g.map_or(String::new(), |g| format!("{}%", g.util)).into(),
+            g.map_or(String::new(), |g| of(g.mem_used, g.mem_total)).into(),
+            g.and_then(|g| g.temp).map_or(String::new(), |t| format!("{t}°C")).into(),
+            Line::from(model_name(&s.info, &s.props)).fg(DIM),
+        ]);
+        if n == i { row.style(Style::new().add_modifier(Modifier::REVERSED)) } else { row }
+    });
+    let w = [
+        Constraint::Length(20),
+        Constraint::Length(if wide { 14 } else { 0 }),
+        Constraint::Length(13),
+        Constraint::Length(5),
+        Constraint::Length(20),
+        Constraint::Length(6),
+        Constraint::Fill(1),
+    ];
+    let head = Row::new(["   server", "card", "now", "GPU", "VRAM", "temp", "model"]).fg(DIM);
+    let b = panel(vec!["Servers".bold(), "  h l to choose, the rest of this tab is about that one".fg(DIM)]);
+    f.render_widget(Table::new(rows, w).header(head).column_spacing(1).block(b), a);
+    let n = v.servers.len() as u16;
+    app.clicks.extend((0..n.min(a.height.saturating_sub(3))).map(|y| (Rect::new(a.x, a.y + 2 + y, a.width, 1), Click::Server(y as usize))));
+}
+
 fn draw_overview(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
+    let n = app.view.servers.len();
+    let h = if n > 1 && a.height as usize >= 26 + n { n as u16 + 3 } else { 0 };
+    let [top, a] = Layout::vertical([Constraint::Length(h), Constraint::Min(0)]).areas(a);
+    if h > 0 {
+        draw_servers(f, top, app, i);
+    }
     let s = &app.view.servers[i];
     let slot_h = (s.slots.len().max(1) as u16 + 3).min((a.height / 3).max(4));
     let wide = a.width >= 100;
@@ -1275,8 +1492,8 @@ fn draw_overview(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
         let [g, p] = Layout::vertical([Constraint::Fill(1), Constraint::Fill(1)]).areas(l);
         draw_speed(f, g, app, "Generation", &s.gen_hist, GEN);
         draw_speed(f, p, app, "Prompt", &s.prompt_hist, PROMPT);
-        draw_hardware(f, r, &app.view, Some(s));
-        draw_slots(f, slots, s, app.view.now);
+        draw_hardware(f, r, &hardware(&app.view, s), Some(s));
+        draw_slots(f, slots, s, None, app.view.now);
         app.clicks.push((reqs, Click::Tab(1)));
         app.clicks.push((l, Click::Key(KeyCode::Char('z'))));
         draw_recent(f, reqs, s);
@@ -1285,8 +1502,8 @@ fn draw_overview(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
         let [g, p] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(g);
         draw_speed(f, g, app, "Generation", &s.gen_hist, GEN);
         draw_speed(f, p, app, "Prompt", &s.prompt_hist, PROMPT);
-        draw_hardware(f, hw, &app.view, Some(s));
-        draw_slots(f, slots, s, app.view.now);
+        draw_hardware(f, hw, &hardware(&app.view, s), Some(s));
+        draw_slots(f, slots, s, None, app.view.now);
         draw_recent(f, reqs, s);
     }
 }
@@ -1362,7 +1579,7 @@ fn row(label: &str, spans: Vec<Span<'static>>) -> Line<'static> {
     Line::from(v)
 }
 
-fn draw_hardware(f: &mut Frame, a: Rect, v: &View, s: Option<&ServerView>) {
+fn draw_hardware(f: &mut Frame, a: Rect, v: &Machine, s: Option<&ServerView>) {
     let mut out: Vec<Line> = vec![];
     let w = 14;
     for g in &v.gpus {
@@ -1379,7 +1596,7 @@ fn draw_hardware(f: &mut Frame, a: Rect, v: &View, s: Option<&ServerView>) {
         let ratio = g.mem_used as f64 / g.mem_total.max(1) as f64;
         let mut l = gauge(ratio, w, GEN);
         l.push(format!(" {}", of(g.mem_used, g.mem_total)).bold());
-        if let Some(m) = s.and_then(|s| g.procs.get(&s.info.pid?)) {
+        if let Some(m) = s.and_then(|s| g.procs.get(&s.info.pid.or(s.info.far_pid)?)) {
             l.push(format!("  server {}", bytes(*m)).fg(DIM));
         }
         out.push(row("VRAM", l));
@@ -1405,13 +1622,18 @@ fn draw_hardware(f: &mut Frame, a: Rect, v: &View, s: Option<&ServerView>) {
         out.push(Line::from(format!(" {e}")).fg(DIM));
     }
     let y = &v.sys;
+    let far = s.and_then(|s| s.info.far.as_ref());
+    // nothing is known of a machine that cannot be reached
+    let has = far.is_none() || y.mem_total > 0;
     let mut l = gauge(y.cpu_pct / 100.0, w, Color::Blue);
     l.push(format!(" {:>3.0}%  ", y.cpu_pct).bold());
     if let Some(t) = y.cpu_temp {
         l.push(format!("{t:.0}°C  ").fg(level(t, 85.0, 93.0)));
     }
     l.push(format!("load {:.1}/{}", y.load1, y.cores).fg(DIM));
-    out.push(row("CPU", l));
+    if has {
+        out.push(row("CPU", l));
+    }
 
     let used = y.mem_total.saturating_sub(y.mem_avail);
     let ratio = used as f64 / y.mem_total.max(1) as f64;
@@ -1419,7 +1641,9 @@ fn draw_hardware(f: &mut Frame, a: Rect, v: &View, s: Option<&ServerView>) {
     l.push(format!(" {}", of(used, y.mem_total)).fg(if ratio > 0.92 { BAD } else { Color::Reset }).bold());
     let swap = y.swap_total.saturating_sub(y.swap_free);
     l.push(format!("  swap {}", bytes(swap)).fg(DIM));
-    out.push(row("RAM", l));
+    if has {
+        out.push(row("RAM", l));
+    }
 
     if let Some(p) = s.and_then(|s| s.proc.as_ref()) {
         out.push(row(
@@ -1440,7 +1664,9 @@ fn draw_hardware(f: &mut Frame, a: Rect, v: &View, s: Option<&ServerView>) {
     }
     let title = if v.gpus.is_empty() { "Hardware".into() } else { v.gpus.iter().map(|g| g.name.clone()).collect::<Vec<_>>().join(" + ") };
     let mut title = vec![title.bold()];
-    if s.is_some_and(|s| s.info.pid.is_none()) {
+    if let Some(f) = far {
+        title.push(format!("  on {}", f.name).fg(DIM));
+    } else if s.is_some_and(|s| s.info.pid.is_none()) {
         title.push("  of this machine, not the server".fg(DIM));
     }
     let b = panel(title);
@@ -1455,9 +1681,10 @@ fn draw_hardware(f: &mut Frame, a: Rect, v: &View, s: Option<&ServerView>) {
     }
 }
 
-fn draw_slots(f: &mut Frame, a: Rect, s: &ServerView, now: f64) {
+/// `name`: of the server, where it is not the only one.
+fn draw_slots(f: &mut Frame, a: Rect, s: &ServerView, name: Option<&str>, now: f64) {
     let busy = s.slots.iter().filter(|x| x.busy).count();
-    let mut t = vec!["Slots".bold(), format!("  {busy} of {} working", s.slots.len()).fg(DIM)];
+    let mut t = vec![name.map_or("Slots".into(), |n| format!("Slots of {n}")).bold(), format!("  {busy} of {} working", s.slots.len()).fg(DIM)];
     if let Some(d) = s.metrics.as_ref().and_then(|m| m.get("requests_deferred")).filter(|&&d| d > 0.0) {
         t.push(format!("  {d:.0} waiting").fg(WARN));
     }
@@ -1732,7 +1959,9 @@ fn tips(app: &App, i: usize) -> Vec<Tip> {
     let slot = s.slots.first().map(|x| x.n_ctx).filter(|&n| n > 0);
     // an alias can stand for several files
     let file = |s: &Setup| s.flags.first().filter(|f| f.ends_with(".gguf")).cloned();
-    let free = app.view.gpus.iter().filter(|g| g.mem_total > 0).map(|g| g.mem_total.saturating_sub(g.mem_used)).max();
+    let on = hardware(&app.view, s);
+    let known = s.info.pid.or(s.info.far_pid).is_some();
+    let free = on.gpus.iter().filter(|g| g.mem_total > 0).map(|g| g.mem_total.saturating_sub(g.mem_used)).max();
     advice::advice(&Facts {
         args: &s.info.args,
         env: &s.info.env,
@@ -1743,12 +1972,12 @@ fn tips(app: &App, i: usize) -> Vec<Tip> {
         done: s.done.iter().collect(),
         offloaded: s.offloaded,
         // while it loads the memory is not in use yet
-        vram_free: free.filter(|_| s.info.pid.is_some() && s.health == Health::Ok),
+        vram_free: free.filter(|_| known && s.health == Health::Ok),
         swap: s.proc.as_ref().map_or(0, |p| p.swap),
-        waits: app.books.get(&book_of(&s.info)).map_or((0, 0.0), |b| b.waits(app.view.now)),
+        waits: app.book.waits(&s.info.place(), app.view.now),
         starts: app.view.starts.as_ref().filter(|_| s.info.pid.is_some()),
         file: server::arg(&s.info.args, &["-m", "--model"]).map_or(String::new(), starts::name),
-        no_log: s.info.pid.is_some() && s.log_source.starts_with("none"),
+        no_log: known && s.log_source.starts_with("none"),
     })
 }
 
@@ -1896,13 +2125,17 @@ fn show(v: &Value) -> String {
 
 fn alerts(v: &View, s: &ServerView) -> Vec<(Color, String)> {
     let mut a = vec![];
+    let m = hardware(v, s);
+    if let Some(Err(why)) = &s.machine {
+        a.push((WARN, why.clone()));
+    }
     match &s.health {
         Health::Stopped => a.push((BAD, format!("the server process ended {} ago", dur(s.in_state)))),
         Health::Unreachable(e) => a.push((BAD, format!("no answer over HTTP: {e}"))),
         Health::Loading if s.in_state > 300.0 => a.push((WARN, format!("still loading after {}", dur(s.in_state)))),
         _ => {}
     }
-    for g in &v.gpus {
+    for g in &m.gpus {
         if let Some((t, true)) = g.throttle {
             a.push((BAD, format!("{} slows down: {t}", g.name)));
         }
@@ -1925,8 +2158,8 @@ fn alerts(v: &View, s: &ServerView) -> Vec<(Color, String)> {
     if let Some(p) = s.proc.as_ref().filter(|p| p.swap > 256 << 20) {
         a.push((WARN, format!("{} of the server is in swap", bytes(p.swap))));
     }
-    if v.sys.mem_total > 0 && (v.sys.mem_avail as f64) < 0.05 * v.sys.mem_total as f64 {
-        a.push((BAD, format!("only {} of RAM available", bytes(v.sys.mem_avail))));
+    if m.sys.mem_total > 0 && (m.sys.mem_avail as f64) < 0.05 * m.sys.mem_total as f64 {
+        a.push((BAD, format!("only {} of RAM available", bytes(m.sys.mem_avail))));
     }
     if let Some(e) = s.last_error.as_ref().filter(|e| e.at.is_some_and(|t| v.now - t < 300.0)) {
         a.push((BAD, format!("log: {}", e.text)));
@@ -2034,14 +2267,17 @@ mod tests {
             proc: Some(Proc::default()),
             gen_hist: (0..300).map(|x| x as f32).collect(),
             prompt_hist: VecDeque::new(),
-            note: Note::On,
-            talks: vec![],
+            machine: None,
             offloaded: None,
         };
         let mut a = App::new(0, 1.0, None);
         a.view = View {
             servers: vec![s],
-            gpus: vec![Gpu { name: "RTX".into(), util: 50, mem_used: 1 << 32, mem_total: 1 << 33, ..Default::default() }],
+            note: Note::On,
+            machine: Machine {
+                gpus: vec![crate::gpu::Gpu { name: "RTX".into(), util: 50, mem_used: 1 << 32, mem_total: 1 << 33, ..Default::default() }],
+                ..Default::default()
+            },
             now: 1000.0 + 2805.0,
             ..Default::default()
         };
@@ -2064,7 +2300,7 @@ mod tests {
         let mut second = ask(2, "It is 12:02.");
         let why = Why::Changed { msg: 1, role: "system".into(), at: 10, was: "It is 12:01.".into(), now: "It is 12:02.".into() };
         second.change = Some(Change { since: 1.0, why, same: 1010, all: 9000 });
-        a.view.servers[0].talks = vec![Arc::new(first), Arc::new(second)];
+        a.view.talks = vec![Arc::new(first), Arc::new(second)];
         let mut h = crate::history::History::open(None, true);
         for (i, (flag, ms)) in [("-ngl 80", 4000.0), ("-ngl 99", 2000.0)].into_iter().enumerate() {
             let setup = crate::history::Setup { model: "M".into(), build: "b1".into(), flags: vec!["-c 4096".into(), flag.into()] };
@@ -2076,8 +2312,8 @@ mod tests {
         }
         (a.view.past, a.view.place) = (h.groups(&Default::default(), &Pick::All), h.place());
         let mut book = Book::default();
-        book.update("k", a.view.servers[0].talks.iter(), &[], true, a.view.now);
-        a.books.insert(book_of(&a.view.servers[0].info), book);
+        book.update("k", "", a.view.talks.iter(), &[], true, a.view.now);
+        a.book = book;
         let start = |at: f64, idle| Start { pid: 1, model: "M-Q4".into(), at, ready: Some(at + 20.0), last: Some(at + 50.0), stop: Some(at + 50.0 + idle) };
         a.view.starts = starts::report(&[0.0, 1000.0, 2000.0, 3000.0, 4000.0].map(|t| start(t, 300.0)), 4800.0);
         a
@@ -2111,15 +2347,20 @@ mod tests {
         let y = t.lines().position(|l| l.contains("first request")).unwrap();
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 45, y as u16);
         assert_eq!(a.chosen, Some(1));
-        a.view.servers[0].talks.clear();
-        a.view.servers[0].note = Note::NeedsGrant("/x".into());
+        a.view.talks.clear();
+        a.view.note = Note::NeedsGrant("/x".into());
         assert!(to_text(&mut a, 140, 40).contains("setcap"));
     }
 
     #[test]
     fn the_tree_filters_the_tabs() {
         let mut a = full_app();
-        let who = |h: &str, id: &str, parent: Option<&str>| crate::who::Who { harness: h.into(), id: id.into(), parent: parent.map(String::from) };
+        let who = |h: &str, id: &str, parent: Option<&str>| crate::who::Who {
+            harness: h.into(),
+            id: id.into(),
+            parent: parent.map(String::from),
+            ..Default::default()
+        };
         let m = |n: u64, w| {
             let mut t = crate::tap::tests::talk(n, vec![(Kind::Answer, format!("answer number {n}"))], vec![("user", format!("question {n}"))], End::Done);
             Arc::make_mut(&mut t).who = w;
@@ -2127,15 +2368,15 @@ mod tests {
         };
         let talks = [m(11, who("Codex", "a", None)), m(12, who("Codex", "b", Some("a"))), m(13, who("Kilo", "c", None))];
         let mut book = Book::default();
-        book.update("k", talks.iter(), &[], true, a.view.now);
-        a.books.insert(book_of(&a.view.servers[0].info), book);
+        book.update("k", "", talks.iter(), &[], true, a.view.now);
+        a.book = book;
         a.look_again();
         press(&mut a, "5");
         // what `take_talks` does with a real server
         let see = |a: &mut App| {
-            a.view.servers[0].talks = talks.iter().filter(|t| a.sides[0].tree.covers(&a.sides[0].pick, &t.who)).cloned().collect();
+            a.view.talks = talks.iter().filter(|t| a.sides[0].tree.covers(&a.sides[0].pick, &t.who)).cloned().collect();
             a.all_talks = 3;
-            let v = a.view.servers[0].talks.clone();
+            let v = a.view.talks.clone();
             a.feed.advance(&v, None, Instant::now());
             let t = to_text(a, 150, 40);
             let n: Vec<u32> = (11..14).filter(|n| t.contains(&format!("answer number {n}"))).collect();
@@ -2152,7 +2393,7 @@ mod tests {
         assert_eq!(see(&mut a).0, [12]);
         // the keys belong to the text again, and the other tabs show the same part
         press(&mut a, "\n8");
-        assert!(!a.in_tree && a.book().unwrap().runs().len() == 1);
+        assert!(!a.in_tree && a.book.runs().len() == 1);
         press(&mut a, "t");
         press(&mut a, "gT");
         assert!(a.in_tree && a.tab == PAST);
@@ -2166,7 +2407,7 @@ mod tests {
         let t = see(&mut a).1;
         assert!(!t.contains("Whole system") && t.contains("only Kilo"), "{t}");
         // text that is gone
-        a.view.servers[0].talks.clear();
+        a.view.talks.clear();
         assert!(to_text(&mut a, 150, 40).contains("not kept any more"));
         // narrow: only while it is used
         press(&mut a, "T");
@@ -2221,10 +2462,10 @@ mod tests {
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 45, y);
         assert_eq!(a.tab, LIVE);
         press(&mut a, "8");
-        a.view.servers[0].talks.clear();
+        a.view.talks.clear();
         press(&mut a, "\n");
         assert!(a.tab == RUNS && to_text(&mut a, 140, 40).contains("not there"));
-        a.books.clear();
+        a.book = Book::default();
         assert!(to_text(&mut a, 140, 40).contains("No request yet"));
     }
 
@@ -2395,6 +2636,111 @@ mod tests {
         assert_eq!(a.selected.as_deref(), Some("k2"));
         press(&mut a, "h");
         assert_eq!((a.selected.as_deref(), a.help), (Some("k"), false));
+    }
+
+    /// Two servers, each with a request of the same session.
+    fn two_servers() -> (App, Mutex<Shared>) {
+        let mut a = app();
+        let shared = Mutex::new(Shared::default());
+        for (n, base) in ["http://127.0.0.1:1", "http://10.0.0.9:2"].into_iter().enumerate() {
+            let s = crate::Server::start(Info { key: format!("k{n}"), base: Some(base.into()), ..Default::default() }, Duration::from_secs(9), false);
+            s.stop();
+            let mut t = crate::tap::tests::talk(n as u64 + 1, vec![(Kind::Answer, format!("answer {n}"))], vec![("user", format!("question {n}"))], End::Done);
+            let w = Arc::make_mut(&mut t);
+            (w.who.place, w.start) = (base.into(), 5.0 - n as f64);
+            s.tap.lock().unwrap().talks.push_back(t);
+            shared.lock().unwrap().servers.push(s);
+        }
+        a.tab = LIVE;
+        a.update(&shared);
+        a.update_live(&shared);
+        (a, shared)
+    }
+
+    #[test]
+    fn several_servers_together() {
+        let (mut a, shared) = two_servers();
+        let ids = |a: &App| a.view.talks.iter().map(|t| t.id).collect::<Vec<_>>();
+        // both, by time
+        assert_eq!((ids(&a), a.whole(), a.book.runs().len()), (vec![2, 1], true, 2));
+        let t = to_text(&mut a, 150, 40);
+        for x in ["All servers", "10.0.0.9:2", "127.0.0.1:1", "all 2 together", "answer 0", "answer 1"] {
+            assert!(t.contains(x), "{x} is missing:\n{t}");
+        }
+        // one after the other, and the tree goes along
+        a.switch(true, &shared);
+        assert_eq!((ids(&a), a.selected.as_deref(), a.whole()), (vec![1], Some("k0"), false));
+        a.switch(true, &shared);
+        assert_eq!((ids(&a), a.selected.as_deref(), a.book.runs().len()), (vec![2], Some("k1"), 1));
+        assert!(to_text(&mut a, 150, 40).contains("only 10.0.0.9:2"));
+        // still so after new data, and in the other tabs
+        a.update(&shared);
+        a.tab = 0;
+        assert_eq!(a.selected.as_deref(), Some("k1"));
+        let t = to_text(&mut a, 150, 50);
+        assert!(t.contains("Servers") && t.contains("server 2 of 2"), "{t}");
+        a.switch(true, &shared);
+        a.tab = LIVE;
+        a.update_live(&shared);
+        assert_eq!((ids(&a), a.selected.as_deref()), (vec![1], Some("k0")));
+        a.switch(false, &shared);
+        assert_eq!((ids(&a), a.whole()), (vec![2, 1], true));
+        a.tab = RUNS;
+        assert!(to_text(&mut a, 150, 40).contains("server"));
+        // the same session on another server is another one
+        let who = |p: &str| crate::who::Who { place: p.into(), harness: "oh-my-pi".into(), id: "s".into(), ..Default::default() };
+        let pick = Pick::Node("http://10.0.0.9:2".into(), "s".into());
+        let tree = &a.sides[0].tree;
+        assert!(tree.covers(&pick, &who("http://10.0.0.9:2")) && !tree.covers(&pick, &who("http://127.0.0.1:1")));
+        // one is gone
+        shared.lock().unwrap().servers.remove(1);
+        a.update(&shared);
+        assert!(!a.whole() && a.names().is_empty() && a.selected.as_deref() == Some("k0"));
+    }
+
+    #[test]
+    fn progress_of_a_server_without_text() {
+        let (mut a, shared) = two_servers();
+        let show = |a: &mut App| {
+            a.update(&shared);
+            a.update_live(&shared);
+            to_text(a, 150, 40)
+        };
+        shared.lock().unwrap().servers[0].tap.lock().unwrap().note = Note::On;
+        shared.lock().unwrap().servers[1].tap.lock().unwrap().note = Note::Elsewhere;
+        let t = show(&mut a);
+        assert!(t.contains("answer 0") && t.contains("Slots of 10.0.0.9:2") && !t.contains("cannot be read"), "{t}");
+        shared.lock().unwrap().servers[1].tap.lock().unwrap().talks.clear();
+        a.show_server(Some(1), &shared);
+        let t = show(&mut a);
+        assert!(t.contains("do not reach it through your tunnel") && t.contains("Slots of") && !t.contains("not kept any more"), "{t}");
+        a.show_server(Some(0), &shared);
+        assert!(!show(&mut a).contains("Slots of"));
+    }
+
+    #[test]
+    fn a_server_starts_again_and_stays_chosen() {
+        let (mut a, shared) = two_servers();
+        a.show_server(Some(1), &shared);
+        let base = Some("http://10.0.0.9:2".to_string());
+        let s = crate::Server::start(Info { key: "new".into(), base, ..Default::default() }, Duration::from_secs(9), false);
+        s.stop();
+        shared.lock().unwrap().servers[1] = s;
+        a.update(&shared);
+        assert_eq!(a.selected.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn hardware_of_another_machine() {
+        let mut a = app();
+        let gpu = crate::gpu::Gpu { name: "RTX 3070".into(), util: 7, mem_total: 1 << 33, ..Default::default() };
+        a.view.servers[0].machine = Some(Ok(Machine { gpus: vec![gpu], ..Default::default() }));
+        let t = to_text(&mut a, 140, 40);
+        assert!(t.contains("RTX 3070") && t.contains("7%"), "{t}");
+        // not the numbers of this one
+        a.view.servers[0].machine = Some(Err("SSH to box: no route".into()));
+        let t = to_text(&mut a, 140, 40);
+        assert!(t.contains("▲ SSH to box: no route") && !t.contains("50%"), "{t}");
     }
 
     #[test]

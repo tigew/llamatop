@@ -57,6 +57,8 @@ pub struct Step {
     task: Option<i64>,
     from: String,
     who: Who,
+    /// the server, see `Info::place`
+    pub place: String,
     title: String,
     /// for the tree: what the session or subagent is about, and how many tools the model was offered
     about: String,
@@ -98,6 +100,7 @@ impl Step {
         let (first, last) = (users.clone().next(), users.next_back());
         let mut s = Step {
             talk: Some(t.id),
+            place: t.who.place.clone(),
             from: t.from.clone(),
             who: t.who.clone(),
             about: t.task.clone().unwrap_or_else(|| {
@@ -225,7 +228,7 @@ impl Step {
     }
 }
 
-/// All requests of the servers on one address.
+/// All requests of all servers.
 #[derive(Default)]
 pub struct Book {
     steps: Vec<Step>,
@@ -254,11 +257,11 @@ impl Book {
     /// The run that a new request goes on with.
     fn run_for(&self, s: &Step) -> Option<u64> {
         if s.talk.is_none() {
-            let last = self.steps.iter().rev().find(|o| o.talk.is_none())?;
+            let last = self.steps.iter().rev().find(|o| o.talk.is_none() && o.place == s.place)?;
             return (s.start - last.end.unwrap_or(s.start) < PAUSE).then_some(last.run);
         }
         let same = |o: &&Step| {
-            if o.talk.is_none() || o.from != s.from || o.msgs == 0 {
+            if o.talk.is_none() || o.place != s.place || o.from != s.from || o.msgs == 0 {
                 return false;
             }
             // the same question with more behind it, or once more after it failed
@@ -270,12 +273,13 @@ impl Book {
     }
 
     /// How far the clock of a log is behind, from a request that was seen on both ways.
-    fn clock(&self, reqs: &[&&Req]) -> Option<f64> {
-        let sure = self.steps.iter().rev().find_map(|s| Some(s.end? - reqs.iter().find(|r| s.is_same(r))?.end?));
+    fn clock(&self, place: &str, reqs: &[&&Req]) -> Option<f64> {
+        let steps = || self.steps.iter().filter(|s| s.place == place);
+        let sure = steps().rev().find_map(|s| Some(s.end? - reqs.iter().find(|r| s.is_same(r))?.end?));
         if sure.is_some_and(|d| d.abs() < 60.0) {
             return sure;
         }
-        let ended = self.steps.iter().filter(|s| s.talk.is_some() && s.usage.read > 0 && s.usage.wrote > 1);
+        let ended = steps().filter(|s| s.talk.is_some() && s.usage.read > 0 && s.usage.wrote > 1);
         let pairs = ended.flat_map(|s| reqs.iter().map(move |r| (s, r))).filter(|(s, r)| (s.usage.read, s.usage.wrote) == (r.prompt_tok, r.gen_tok));
         let apart = pairs.filter_map(|(s, r)| Some(s.end? - r.end?)).filter(|d| d.abs() < CLOCK);
         apart.min_by(|a, b| a.abs().total_cmp(&b.abs()))
@@ -297,7 +301,8 @@ impl Book {
     }
 
     /// `listens`: the text of the server is read, so its requests are known without the log.
-    pub fn update<'a>(&mut self, server: &str, talks: impl Iterator<Item = &'a Arc<Talk>>, reqs: &[&Req], listens: bool, now: f64) {
+    /// `server` is one process, `place` where it is.
+    pub fn update<'a>(&mut self, server: &str, place: &str, talks: impl Iterator<Item = &'a Arc<Talk>>, reqs: &[&Req], listens: bool, now: f64) {
         for t in talks {
             match self.talks.get(&t.id).copied() {
                 None => {
@@ -315,7 +320,7 @@ impl Book {
         reqs.sort_by(|a, b| a.start.total_cmp(&b.start));
         let logged = !reqs.is_empty() || !self.tasks.is_empty();
         if !self.clocks.contains_key(server)
-            && let Some(d) = self.clock(&reqs)
+            && let Some(d) = self.clock(place, &reqs)
         {
             self.clocks.insert(server.to_string(), d);
         }
@@ -326,7 +331,7 @@ impl Book {
             let key = (server.to_string(), r.task);
             let has = self.tasks.get(&key).copied();
             if has.and_then(|id| self.step(id)).is_none_or(|s| !s.settled || s.talk.is_none())
-                && let Some(id) = self.steps.iter().rev().find(|s| s.is_same(r)).map(|s| s.id)
+                && let Some(id) = self.steps.iter().rev().find(|s| s.place == place && s.is_same(r)).map(|s| s.id)
                 && has != Some(id)
             {
                 self.assign(key, id, r);
@@ -346,6 +351,7 @@ impl Book {
             // the first one that waits for a slot
             let fits = |s: &&mut Step| {
                 s.talk.is_some()
+                    && s.place == place
                     && s.task.is_none()
                     && !s.is_other(r)
                     && r.start > s.start - slop
@@ -364,13 +370,13 @@ impl Book {
                 // its packets may still come
                 continue;
             } else {
-                let mut s = Step::default();
+                let mut s = Step { place: place.to_string(), ..Default::default() };
                 s.log(r);
                 self.push(s)
             };
             self.tasks.insert(key, id);
         }
-        for s in self.steps.iter_mut().rev().take(50) {
+        for s in self.steps.iter_mut().rev().filter(|s| s.place == place).take(50) {
             s.queued = logged && clock.is_some() && s.end.is_none() && s.launch.is_none() && s.first.is_none() && now - s.start > 1.0;
         }
         if self.steps.len() > KEEP {
@@ -381,8 +387,8 @@ impl Book {
     }
 
     /// The server is gone: what it was doing has ended.
-    pub fn stopped(&mut self, now: f64) {
-        for s in self.steps.iter_mut().filter(|s| s.end.is_none()) {
+    pub fn stopped(&mut self, place: &str, now: f64) {
+        for s in self.steps.iter_mut().filter(|s| s.place == place && s.end.is_none()) {
             (s.end, s.failed) = (Some(now), true);
         }
     }
@@ -402,7 +408,11 @@ impl Book {
     /// Leaves out all others from the runs.
     pub fn show(&mut self, tree: &Tree, pick: &Pick) {
         for s in &mut self.steps {
-            s.hidden = *pick != Pick::All && (s.talk.is_none() || !tree.covers(pick, &s.who));
+            s.hidden = match pick {
+                Pick::All => false,
+                Pick::Server(p) => *p != s.place,
+                _ => s.talk.is_none() || !tree.covers(pick, &s.who),
+            };
         }
     }
 
@@ -444,8 +454,8 @@ impl Book {
     }
 
     /// Requests that waited a second or more for a slot, and how long in all.
-    pub fn waits(&self, now: f64) -> (usize, f64) {
-        let w = self.steps.iter().map(|s| s.waited(now)).filter(|&w| w >= 1.0);
+    pub fn waits(&self, place: &str, now: f64) -> (usize, f64) {
+        let w = self.steps.iter().filter(|s| s.place == place).map(|s| s.waited(now)).filter(|&w| w >= 1.0);
         (w.clone().count(), w.sum())
     }
 
@@ -456,7 +466,7 @@ impl Book {
             let v = o.spans(now).into_iter().filter(|x| x.0 != What::Wait);
             v.map(|x| (x.2.min(w.2) - x.1.max(w.1)).max(0.0)).sum::<f64>()
         };
-        let others = self.steps.iter().filter(|o| o.id != s.id && o.start < w.2 && o.end.unwrap_or(now) > w.1);
+        let others = self.steps.iter().filter(|o| o.id != s.id && o.place == s.place && o.start < w.2 && o.end.unwrap_or(now) > w.1);
         others.max_by(|a, b| busy(a).total_cmp(&busy(b))).filter(|o| busy(o) > 0.5)
     }
 }
@@ -582,12 +592,12 @@ pub fn chosen_step<'a>(r: &Run<'a>, step: Option<u64>) -> (usize, &'a Step) {
     (i, r.steps[i])
 }
 
-/// `chosen` counts from the newest run.
-pub fn draw(f: &mut Frame, a: Rect, book: Option<&Book>, chosen: usize, step: Option<u64>, listens: bool, now: f64) -> Places {
-    let runs = book.map_or(vec![], Book::runs);
-    let Some((book, r)) = book.zip(runs.get(chosen.min(runs.len().saturating_sub(1)))) else {
-        let some = book.is_some_and(|b| !b.steps.is_empty());
-        let t = if some {
+/// `chosen` counts from the newest run. `names`: of the servers by place, if there are several.
+#[allow(clippy::too_many_arguments)]
+pub fn draw(f: &mut Frame, a: Rect, book: &Book, names: &HashMap<String, String>, chosen: usize, step: Option<u64>, listens: bool, now: f64) -> Places {
+    let runs = book.runs();
+    let Some(r) = runs.get(chosen.min(runs.len().saturating_sub(1))) else {
+        let t = if !book.steps.is_empty() {
             "\n No request of this part of the tree."
         } else {
             "\n No request yet. The requests that a program makes for one task are put together here."
@@ -617,6 +627,7 @@ pub fn draw(f: &mut Frame, a: Rect, book: Option<&Book>, chosen: usize, step: Op
         let row = Row::new(vec![
             Line::from(clock(r.start())),
             Line::from(if r.steps[0].msgs > 0 && !r.steps[0].title.is_empty() { r.title().into() } else { r.title().fg(DIM) }),
+            names.get(&r.steps[0].place).cloned().unwrap_or_default().fg(if i == chosen { Color::Reset } else { DIM }).into(),
             r.steps[0].from.clone().fg(if i == chosen { Color::Reset } else { DIM }).into(),
             r.steps.len().to_string().into(),
             dash(r.calls()).into(),
@@ -632,11 +643,23 @@ pub fn draw(f: &mut Frame, a: Rect, book: Option<&Book>, chosen: usize, step: Op
         ]);
         if i == chosen { row.style(Style::new().reversed()) } else { row }
     });
-    let w = [8, 0, if wide { 12 } else { 0 }, 8, 5, 7, 6, 7, 8, time];
+    let server = names.values().map(|n| n.chars().count() as u16).max().unwrap_or(0).min(if a.width >= 90 { 16 } else { 0 });
+    let w = [8, 0, server, if wide { 12 } else { 0 }, 8, 5, 7, 6, 7, 8, time];
     let w = w.iter().enumerate().map(|(i, &w)| if i == 1 { Constraint::Fill(1) } else { Constraint::Length(w) });
-    let head =
-        Row::new(["start", "task", "program", "requests", "tools", "read", "cached", "written", "took", if wide { "where the time went" } else { "time" }])
-            .fg(DIM);
+    let head = Row::new([
+        "start",
+        "task",
+        if server > 0 { "server" } else { "" },
+        "program",
+        "requests",
+        "tools",
+        "read",
+        "cached",
+        "written",
+        "took",
+        if wide { "where the time went" } else { "time" },
+    ])
+    .fg(DIM);
     let mut t = vec!["Runs".bold(), "  the requests of one task together".fg(DIM), position(from, vis, runs.len())];
     if !listens {
         t.push("  without the text of the Live tab: put together by time only".fg(WARN));
@@ -681,7 +704,7 @@ pub fn draw(f: &mut Frame, a: Rect, book: Option<&Book>, chosen: usize, step: Op
     let others: Vec<(What, f64, f64)> = book
         .steps
         .iter()
-        .filter(|s| s.run != r.id && s.start < to_t && s.end.unwrap_or(now) > from_t)
+        .filter(|s| s.run != r.id && s.place == r.steps[0].place && s.start < to_t && s.end.unwrap_or(now) > from_t)
         .flat_map(|s| s.spans(now))
         .filter(|s| s.0 != What::Wait)
         .collect();
@@ -774,8 +797,8 @@ mod tests {
             Arc::new(grew),
             ask(6, 80.0, p(&["<x>\nfix it", "now the next"], 2), false),
         ];
-        b.update("s", v.iter(), &[], true, 100.0);
-        b.update("s", v.iter(), &[], true, 101.0);
+        b.update("s", "", v.iter(), &[], true, 100.0);
+        b.update("s", "", v.iter(), &[], true, 101.0);
         let runs = b.runs();
         let got: Vec<_> = runs.iter().map(|r| (r.title(), r.steps.iter().map(|s| s.talk.unwrap()).collect::<Vec<_>>())).collect();
         let t = |s: &str| s.to_string();
@@ -800,16 +823,16 @@ mod tests {
         let v = [ask(2, 0.0, p(&["a"], 0), false), Arc::new(second)];
         // the clock of the log is 2 s behind
         let a = Req { gen_tok: 2, ..req(7, -2.0, Some(8.0)) };
-        b.update("s", v.iter(), &[&a], true, 11.0);
+        b.update("s", "", v.iter(), &[&a], true, 11.0);
         assert_eq!((b.steps.len(), b.steps[0].task, b.steps[1].queued), (2, Some(7), true));
         assert_eq!(b.steps[0].spans(11.0)[0], (What::Read, 0.0, 2.0));
         assert_eq!(b.steps[1].spans(11.0), [(What::Wait, 1.0, 11.0)]);
         assert_eq!(b.blocker(&b.steps[1], 11.0).map(|s| s.id), Some(1));
         let c = req(8, 8.2, None);
-        b.update("s", v.iter(), &[&c, &a], true, 14.0);
+        b.update("s", "", v.iter(), &[&c, &a], true, 14.0);
         assert_eq!(b.steps[1].spans(14.0), [(What::Wait, 1.0, 10.2), (What::Read, 10.2, 14.0)]);
-        assert_eq!(b.waits(14.0).0, 1);
-        b.stopped(15.0);
+        assert_eq!(b.waits("", 14.0).0, 1);
+        b.stopped("", 15.0);
         assert!(b.runs().iter().all(|r| !r.running()));
     }
 
@@ -825,11 +848,11 @@ mod tests {
         let logged = |task, n: u64| Req { gen_tok: n, ..req(task, 20.0, Some(30.0)) };
         let a = Req { gen_tok: 2, ..req(1, 0.0, Some(10.0)) };
         // two at the same moment: the slot takes the later one first
-        b.update("s", [first.clone(), run(5), run(6)].iter(), &[&a, &req(2, 20.0, None)], true, 21.0);
+        b.update("s", "", [first.clone(), run(5), run(6)].iter(), &[&a, &req(2, 20.0, None)], true, 21.0);
         assert_eq!(b.steps[1].task, Some(2));
         let done = [first, ask(5, 20.0, p(&["x"], 5), false), ask(6, 20.0, p(&["x"], 6), false)];
         for _ in 0..2 {
-            b.update("s", done.iter(), &[&a, &logged(2, 6), &logged(3, 5)], true, 31.0);
+            b.update("s", "", done.iter(), &[&a, &logged(2, 6), &logged(3, 5)], true, 31.0);
         }
         assert_eq!((b.steps.len(), b.steps[1].task, b.steps[2].task), (3, Some(3), Some(2)));
     }
@@ -840,21 +863,21 @@ mod tests {
         let v = [ask(1, 0.0, p(&["a"], 0), false), ask(2, 9.8, p(&["b"], 0), false), ask(3, 20.0, p(&["c"], 0), false)];
         let r = |task: i64, start: f64, wrote: u64| Req { gen_tok: wrote, prompt_ms: 500.04, gen_ms: 7999.96, ..req(task, start, Some(start + 10.0)) };
         // the next one begins as this one ends, and is taken for it while it runs
-        b.update("s", v[..1].iter(), &[&req(12, 9.9, None)], true, 10.1);
+        b.update("s", "", v[..1].iter(), &[&req(12, 9.9, None)], true, 10.1);
         b.clocks.insert("s".into(), 0.0);
-        b.update("s", v[..1].iter(), &[&req(12, 9.9, None)], true, 10.2);
+        b.update("s", "", v[..1].iter(), &[&req(12, 9.9, None)], true, 10.2);
         assert_eq!(b.steps[0].task, Some(12));
-        b.update("s", v[..2].iter(), &[&r(11, 0.0, 1), &req(12, 9.9, None)], true, 19.0);
+        b.update("s", "", v[..2].iter(), &[&r(11, 0.0, 1), &req(12, 9.9, None)], true, 19.0);
         assert_eq!(b.steps[0].task, Some(11));
         let all = [r(11, 0.0, 1), r(12, 9.9, 2), r(13, 20.0, 3)];
         for t in [31.0, 50.0] {
-            b.update("s", v.iter(), &all.iter().collect::<Vec<_>>(), true, t);
+            b.update("s", "", v.iter(), &all.iter().collect::<Vec<_>>(), true, t);
         }
         assert_eq!(b.steps.iter().map(|s| (s.task, s.settled)).collect::<Vec<_>>(), [(Some(11), true), (Some(12), true), (Some(13), true)]);
         // a clock that is far off
         let mut b = Book::default();
         let late: Vec<Req> = all.iter().map(|r| Req { start: r.start - 20.0, end: r.end.map(|e| e - 20.0), ..r.clone() }).collect();
-        b.update("s", v.iter(), &late.iter().collect::<Vec<_>>(), true, 31.0);
+        b.update("s", "", v.iter(), &late.iter().collect::<Vec<_>>(), true, 31.0);
         assert!(b.steps.len() == 3 && b.steps.iter().all(|s| s.settled) && b.clocks["s"] == 20.0);
     }
 
@@ -862,18 +885,18 @@ mod tests {
     fn without_text_the_pauses_tell() {
         let mut b = Book::default();
         let r = [req(1, 0.0, Some(4.0)), req(2, 5.0, Some(9.0)), req(3, 200.0, None)];
-        b.update("s", [].iter(), &r.iter().collect::<Vec<_>>(), false, 203.0);
+        b.update("s", "", [].iter(), &r.iter().collect::<Vec<_>>(), false, 203.0);
         let done = req(3, 200.0, Some(204.0));
-        b.update("s", [].iter(), &[&done], false, 205.0);
+        b.update("s", "", [].iter(), &[&done], false, 205.0);
         // another server has the same numbers
-        b.update("t", [].iter(), &[&req(3, 500.0, Some(504.0))], false, 505.0);
+        b.update("t", "", [].iter(), &[&req(3, 500.0, Some(504.0))], false, 505.0);
         let n: Vec<_> = b.runs().iter().map(|r| r.steps.len()).collect();
         assert_eq!((n, b.steps[2].spans(205.0)), (vec![1, 1, 2], vec![(What::Read, 200.0, 201.0), (What::Write, 201.0, 204.0)]));
         // while the packets are read too, a request of the log is one of theirs that is late
         let mut b = Book::default();
-        b.update("s", [].iter(), &[&done], true, 205.0);
+        b.update("s", "", [].iter(), &[&done], true, 205.0);
         assert!(b.steps.is_empty());
-        b.update("s", [].iter(), &[&done], true, 213.0);
+        b.update("s", "", [].iter(), &[&done], true, 213.0);
         assert_eq!(b.steps.len(), 1);
     }
 
@@ -887,7 +910,7 @@ mod tests {
     #[test]
     fn one_part_of_the_tree() {
         let mut b = Book::default();
-        let who = |id: &str, parent: Option<&str>| Who { harness: "X".into(), id: id.into(), parent: parent.map(String::from) };
+        let who = |id: &str, parent: Option<&str>| Who { harness: "X".into(), id: id.into(), parent: parent.map(String::from), ..Default::default() };
         let by = |mut t: Arc<Talk>, w: Who| {
             Arc::make_mut(&mut t).who = w;
             t
@@ -898,16 +921,16 @@ mod tests {
             by(ask(3, 40.0, p(&["d"], 0), false), who("t", None)),
         ];
         let logged = Req { gen_tok: 3, ..req(9, 40.0, Some(50.0)) };
-        b.update("s", v.iter(), &[&logged], true, 51.0);
+        b.update("s", "", v.iter(), &[&logged], true, 51.0);
         let t = b.tree(51.0);
         let mut n = |p: Pick| {
             b.show(&t, &p);
             b.runs().iter().map(|r| r.title()).collect::<Vec<_>>()
         };
-        assert_eq!(n(Pick::Node("s".into())), ["b", "a"]);
-        assert_eq!((n(Pick::Only("s".into())), n(Pick::All).len()), (vec!["a".to_string()], 3));
+        assert_eq!(n(Pick::Node("".into(), "s".into())), ["b", "a"]);
+        assert_eq!((n(Pick::Only("".into(), "s".into())), n(Pick::All).len()), (vec!["a".to_string()], 3));
         let got = |b: &mut Book| b.senders().into_iter().map(|s| (s.1, s.2.id)).collect::<Vec<_>>();
-        b.update("s", v.iter(), &[&logged], true, 52.0);
+        b.update("s", "", v.iter(), &[&logged], true, 52.0);
         assert_eq!((got(&mut b), got(&mut b)), (vec![(9, "t".to_string())], vec![]));
     }
 

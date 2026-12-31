@@ -135,7 +135,9 @@ pub fn from_row(chosen: usize, vis: usize, n: usize) -> usize {
 /// are with the number of the first one.
 pub fn draw(f: &mut Frame, a: Rect, talks: &[Arc<Talk>], chosen: usize, n_ctx: u64) -> (Option<Bar>, Rect, usize) {
     let Some(t) = talks.iter().rev().nth(chosen) else { return (None, Rect::ZERO, 0) };
-    let ratio = ratio(talks);
+    // another server has another model
+    let near: Vec<Arc<Talk>> = talks.iter().filter(|x| x.who.place == t.who.place).cloned().collect();
+    let ratio = ratio(&near);
     let p = parts(t, ratio);
     let about = if p.known { "" } else { "about " };
 

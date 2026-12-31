@@ -13,6 +13,7 @@ use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// a request or answer above this size is not kept
 const MAX_BODY: usize = 96 << 20;
@@ -109,11 +110,14 @@ pub enum Note {
     On,
     /// the helper is there but may not read packets yet
     NeedsGrant(PathBuf),
+    /// its text goes another way, so there is nothing to read here and nothing to repair
+    Elsewhere,
     Off(String),
 }
 
 #[derive(Default)]
 pub struct Tap {
+    place: String,
     pub note: Note,
     pub ports: Vec<u16>,
     pub talks: VecDeque<Arc<Talk>>,
@@ -138,7 +142,14 @@ impl Conn {
     }
 }
 
+/// each server counts its requests from another number, so that no two are the same
+static SERVERS: AtomicU64 = AtomicU64::new(1);
+
 impl Tap {
+    pub fn new(place: String) -> Self {
+        Tap { place, next_id: SERVERS.fetch_add(1, Relaxed) << 32, ..Default::default() }
+    }
+
     pub fn packet(&mut self, p: &[u8], now: f64) {
         let Some(s) = packet::parse(p) else { return };
         let up = self.ports.contains(&s.dst.1);
@@ -220,7 +231,6 @@ impl Tap {
 
     /// A server that starts again on the same address goes on with the text of the one before.
     pub fn inherit(&mut self, old: &Tap) {
-        self.next_id += old.next_id;
         for t in old.talks.iter().rev().filter(|t| t.end.is_some()) {
             self.talks.push_front(t.clone());
         }
@@ -280,7 +290,7 @@ impl Tap {
                 (parent, task) = (parent.or(Some(p)), Some(t));
             }
         }
-        (Who { harness, id, parent }, task)
+        (Who { place: self.place.clone(), harness, id, parent }, task)
     }
 
     /// The earlier request that has the longest beginning in common with this prompt. The last one
@@ -982,7 +992,7 @@ pub mod tests {
         Arc::new(Talk {
             id,
             from: "omp/1".into(),
-            who: Who { harness: "oh-my-pi".into(), id: "s".into(), parent: None },
+            who: Who { harness: "oh-my-pi".into(), id: "s".into(), ..Default::default() },
             task: None,
             start: 1.0,
             first: (!out.is_empty()).then_some(1.5),
@@ -1152,9 +1162,12 @@ pub mod tests {
         // another conversation
         w.post("/v1/chat/completions", ask(&[m("system", "t"), m("user", "one")]));
         assert_eq!((w.last().prompt.as_ref().unwrap().len(), w.last().known.0), (2, 0));
-        let mut next = Tap::default();
+        // no number comes twice, also after a new start
+        let mut next = Tap::new("p".into());
         next.inherit(&w.tap);
-        assert_eq!((next.talks.len(), next.begin(&Head::default(), None, true, 0.0)), (3, 5));
+        let id = next.begin(&Head::default(), None, true, 0.0);
+        assert_eq!((next.talks.len(), next.talks.iter().filter(|t| t.id == id).count()), (3 + 1, 1));
+        assert!(next.talks.back().unwrap().who.place == "p" && Tap::new(String::new()).next_id > id);
     }
 
     #[test]

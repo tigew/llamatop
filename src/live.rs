@@ -3,6 +3,7 @@
 //! Nothing on it is ever replaced. A cursor runs along the text and shows it bit by bit, so that a
 //! block that arrives in one piece scrolls by instead of jumping in.
 
+use crate::command::Run;
 use crate::edits::Files;
 use crate::format::{Code, Formatter, Mode, Room, code_blocks};
 use crate::pics;
@@ -49,6 +50,8 @@ enum What {
     /// (it is output, number of the part, number of its row)
     Text(bool, usize, usize),
     End,
+    /// a row of `Rows::boxes`
+    Command(usize),
 }
 
 /// A step through a text. The number is the direction, or how many lines.
@@ -138,6 +141,11 @@ pub struct Feed {
     pub sign: Rect,
     /// the part of the tree that is shown, if it is not all
     pub only: Option<String>,
+    /// names of the servers by place, if there are several
+    pub names: HashMap<String, String>,
+    /// the commands that each request has led to
+    pub runs: HashMap<u64, Vec<Run>>,
+    now: f64,
 }
 
 /// A place that the outline and the scroll bar show.
@@ -173,6 +181,9 @@ struct Rows {
     files: (HashMap<usize, Arc<Files>>, Option<Arc<Files>>),
     rows: [Vec<Row>; 2],
     heads: [Vec<Head>; 2],
+    /// the commands that the answer asked for, with what they print, and how many rows come before them
+    boxes: Vec<Line<'static>>,
+    own: usize,
 }
 
 /// Name and colour of a part.
@@ -618,12 +629,21 @@ impl Feed {
             if t.end.is_some() && t.state != End::Done {
                 v.push(Row { at, what: What::End });
             }
+            e.own = v.len();
             e.rows[1] = v;
+        }
+        // these change all the time and are few, so they are always made again
+        e.rows[1].truncate(e.own);
+        e.boxes.clear();
+        if let Some(r) = self.runs.get(&t.id).filter(|_| t.end.is_some()) {
+            e.boxes.extend(r.iter().flat_map(|r| command_box(r, w, self.size.1, self.now)));
+            e.rows[1].extend((0..e.boxes.len()).map(|n| Row { at: p + o - 1, what: What::Command(n) }));
         }
         e
     }
 
     pub fn draw(&mut self, f: &mut Frame, a: Rect, note: &Note, talks: &[Arc<Talk>], now: f64) {
+        self.now = now;
         self.spots.clear();
         self.links.clear();
         self.bar = None;
@@ -809,6 +829,9 @@ impl Feed {
         s.push(format!("  {}", dur(t.end.unwrap_or(now) - t.start)).into());
         if !t.from.is_empty() {
             s.push(format!("  for {}", t.from).fg(DIM));
+        }
+        if let Some(n) = self.names.get(&t.who.place) {
+            s.push(format!("  on {n}").fg(DIM));
         }
         if let Some(o) = &self.only {
             s.push(format!("  only {}", o.chars().take(30).collect::<String>()).fg(WARN));
@@ -1076,7 +1099,79 @@ fn line(t: &Talk, e: &Rows, r: &Row, upto: usize, w: usize, x: usize) -> Line<'s
             End::Error(e) => format!("── error: {e}").fg(BAD).into(),
             _ => "── stopped early".fg(WARN).into(),
         },
+        What::Command(n) => e.boxes[n].clone(),
     }
+}
+
+/// A command at work, with the last lines of what it prints. Without those only one row.
+fn command_box(r: &Run, w: usize, h: usize, now: f64) -> Vec<Line<'static>> {
+    let time = dur((r.end.unwrap_or(now) - r.start).max(0.0));
+    let turn = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][(now * 10.0) as usize % 10];
+    let (sign, c) = match (r.end, r.ok) {
+        (None, _) => (turn, WARN),
+        (_, Some(false)) => ("✗", BAD),
+        (_, Some(true)) => ("✓", DIM),
+        _ => ("■", DIM),
+    };
+    let state = match (r.end, r.ok) {
+        (None, _) if r.seen => format!("running {time}"),
+        (None, _) => format!("asked for, {time} ago"),
+        (_, Some(false)) => format!("failed after {time}"),
+        _ => format!("ended after {time}"),
+    };
+    let fit = |s: &str, w: usize| if s.width() > w { shorten(s, w.saturating_sub(1)) + "…" } else { s.to_string() };
+    if !r.open {
+        let first = fit(r.command.lines().next().unwrap_or(""), w.saturating_sub(state.width() + 6).max(12));
+        let mut v = vec!["".into(), Line::from(vec![format!("{sign} ").fg(c), "$ ".fg(DIM), first.bold(), format!("  {state}").fg(c)])];
+        if r.end.is_none() {
+            let more = match crate::addon::missing(&r.harness) {
+                Some(n) => format!("  to see its output here: llamatop --connect {n}"),
+                None => "  its output comes with the next request".into(),
+            };
+            v.push(fit(&more, w).fg(DIM).into());
+        }
+        return v;
+    }
+    if w < 12 {
+        return vec![];
+    }
+    let inner = w - 4;
+    let edge = |a: &str, words: Vec<Span<'static>>, z: &str| {
+        let n = w.saturating_sub(3 + words.iter().map(|s| s.width()).sum::<usize>());
+        let mut v = vec![format!("{a}─").fg(c)];
+        v.extend(words);
+        v.push(format!("{}{z}", "─".repeat(n)).fg(c));
+        Line::from(v)
+    };
+    let row = |s: Vec<Span<'static>>| {
+        let n = inner.saturating_sub(s.iter().map(|s| s.width()).sum::<usize>());
+        let mut v = vec!["│ ".fg(c)];
+        v.extend(s);
+        v.push(format!("{} │", " ".repeat(n)).fg(c));
+        Line::from(v)
+    };
+    let mut v = vec!["".into(), edge("╭", vec![" running a command ".fg(c)], "╮")];
+    if r.end.is_some() {
+        v[1] = edge("╭", vec![" command ".fg(c)], "╮");
+    }
+    let command: Vec<&str> = r.command.lines().collect();
+    for (i, l) in command.iter().take(4).enumerate() {
+        let cut = if i == 3 && command.len() > 4 { format!("{l} … {} more lines", command.len() - 4) } else { l.to_string() };
+        v.push(row(vec![if i == 0 { "$ " } else { "  " }.fg(DIM), fit(&cut.replace('\t', "    "), inner.saturating_sub(2)).bold()]));
+    }
+    v.push(edge("├", vec![" output ".fg(c)], "┤"));
+    let most = (h / 2).clamp(4, 14);
+    let hidden = r.lines.len().saturating_sub(most);
+    if hidden + r.before > 0 {
+        let n = hidden + r.before;
+        v.push(row(vec![format!("… {} earlier line{}", count(n as u64), if n == 1 { "" } else { "s" }).fg(DIM).italic()]));
+    }
+    v.extend(r.lines[hidden..].iter().map(|l| row(vec![fit(l, inner).into()])));
+    if r.lines.is_empty() {
+        v.push(row(vec![if r.end.is_some() { "nothing" } else { "nothing yet" }.fg(DIM).italic()]));
+    }
+    v.push(edge("╰", vec![format!(" {sign} {state} ").fg(c)], "╯"));
+    v
 }
 
 /// What is missing for a tab that shows the traffic.
@@ -1090,6 +1185,10 @@ fn explain(n: &Note) -> Vec<Line<'static>> {
         Note::On | Note::Starting => vec![
             l(if *n == Note::On { "Waiting for the next request." } else { "Starting…" }).fg(DIM),
             l("The prompt, the thinking and the answer show up here while they go through the server.").fg(DIM),
+        ],
+        Note::Elsewhere => vec![
+            l("The programs that use this server do not reach it through your tunnel, which leads to another port.").fg(DIM),
+            l("So their text does not come through this machine. What the server does shows below.").fg(DIM),
         ],
         Note::Off(why) => vec![l(&crate::logs::sanitize(why)).fg(WARN)],
         Note::NeedsGrant(p) => vec![
@@ -1184,6 +1283,36 @@ mod tests {
         s.go(Move::Top);
         let t = s.after(0.0);
         assert!(t.contains("── user") && t.contains("start") && t.contains("looking back"), "{t}");
+    }
+
+    #[test]
+    fn a_command_shows_what_it_prints() {
+        let call = "bash {\"command\": \"make all\"}".to_string();
+        let mut s = Screen::new(vec![talk(1, vec![(Kind::Tool, call)], vec![("user", "go".into())], End::Done)]);
+        s.after(1.0);
+        let mut r = Run { command: "make all".into(), harness: "Codex".into(), start: 90.0, ..Default::default() };
+        s.feed.runs.insert(1, vec![r.clone()]);
+        let t = s.after(0.1);
+        assert!(t.contains("$ make all  asked for") && t.contains("comes with the next request"), "{t}");
+        (r.seen, r.open, r.before) = (true, true, 2);
+        r.lines = (0..40).map(|i| format!("part {i}.")).collect();
+        s.feed.runs.insert(1, vec![r.clone()]);
+        let t = s.after(0.1);
+        assert!(t.contains("part 39.") && !t.contains("part 3.") && t.contains("earlier lines") && t.contains("running"), "{t}");
+        // looking back holds still while it goes on
+        s.go(Move::Top);
+        let t = s.after(0.1);
+        r.lines.push("part 40.".into());
+        (r.end, r.ok) = (Some(95.0), Some(false));
+        s.feed.runs.insert(1, vec![r]);
+        let cut = |t: &str| t.lines().take(5).map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(cut(&s.after(0.1)), cut(&t));
+        s.go(Move::Bottom);
+        let t = s.after(0.1);
+        assert!(t.contains("part 40.") && t.contains("✗ failed after 5s"), "{t}");
+        for w in [1, 5, 13, 30] {
+            command_box(&s.feed.runs[&1][0], w, 3, 0.0);
+        }
     }
 
     #[test]
