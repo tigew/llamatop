@@ -491,7 +491,7 @@ impl Side {
         self.area = a;
         let rows = self.tree.rows(self, now);
         let cur = self.chosen(&rows);
-        let mut b = panel(vec!["Who".bold(), if focus { "  j k h l, Enter" } else { "  t to choose" }.fg(DIM)]);
+        let mut b = panel(vec!["Who".bold(), if focus { "  j k h l, Enter" } else { "  t to choose" }.fg(DIM)], a.width);
         if focus {
             b = b.border_style(Style::new().fg(GEN));
         }

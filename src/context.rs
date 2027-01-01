@@ -1,23 +1,24 @@
 //! The Context tab: what a prompt is made of, and what of it came from the cache.
 
 use crate::cache::{self, Why};
+use crate::live::program;
 use crate::pics::MARK;
 use crate::tap::{Talk, Usage};
-use crate::ui::{BAD, Bar, DIM, GEN, OK, WARN, clock, count, draw_bar, dur, gauge, panel, position};
+use crate::ui::{BAD, Bar, DIM, GEN, OK, WARN, clock, count, draw_bar, dur, fitted, gauge, panel, position, table_row, widths};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 use std::sync::Arc;
 
 const KINDS: [(&str, Color); 9] = [
     ("system prompt", Color::Magenta),
-    ("tool descriptions", Color::LightBlue),
+    ("tool descriptions", Color::White),
     ("user", Color::Green),
     ("answers", Color::Cyan),
     ("thinking", Color::Blue),
     ("tool calls", Color::Yellow),
     ("tool results", Color::LightRed),
     ("other", Color::Gray),
-    ("pictures", Color::White),
+    ("pictures", Color::DarkGray),
 ];
 const PICTURES: usize = 8;
 
@@ -94,13 +95,24 @@ fn parts(t: &Talk, ratio: f64) -> Parts {
 
 fn one_line(s: &str) -> String {
     let l = s.split('\n').find(|l| !l.trim().is_empty()).unwrap_or("");
-    if l.starts_with(MARK) { "[image]".into() } else { l.trim().chars().take(300).collect() }
+    if l.starts_with(MARK) {
+        return "[image]".into();
+    }
+    // a first line like <system-update> says little, so the next ones follow it
+    let start: String = s.trim_start().chars().take(600).collect();
+    start.lines().take_while(|l| !l.starts_with(MARK)).flat_map(str::split_whitespace).collect::<Vec<_>>().join(" ").chars().take(300).collect()
+}
+
+/// Something small is not nothing.
+fn percent(n: f64, all: f64) -> String {
+    let p = n * 100.0 / all.max(1.0);
+    if p > 0.0 && p < 0.5 { "<1%".into() } else { format!("{p:.0}%") }
 }
 
 fn explain(t: &Talk) -> Vec<Line<'static>> {
     let mut v = vec![];
     let Some(c) = &t.change else {
-        return vec![" The first request with a prompt that llamatop saw, so there is nothing to compare it with.".fg(DIM).into()];
+        return vec![" The first prompt that llamatop saw, there is nothing to compare it with.".fg(DIM).into()];
     };
     let r = cache::verdict(c, t.usage.as_ref());
     v.push(Line::from(vec![
@@ -149,16 +161,19 @@ pub fn draw(f: &mut Frame, a: Rect, talks: &[Arc<Talk>], chosen: usize, n_ctx: u
     kinds[PICTURES] = p.pictures;
     let used = kinds.iter().filter(|k| k.0 > 0).count() as u16;
     let why = explain(t);
-    let [top, mid, low] = Layout::vertical([Constraint::Length(used + 7), Constraint::Length(why.len() as u16 + 2), Constraint::Min(4)]).areas(a);
+    // in a small window without the empty line before the list
+    let tight = a.height < used + why.len() as u16 + 15;
+    let [top, mid, low] =
+        Layout::vertical([Constraint::Length(used + 7 - tight as u16), Constraint::Length(why.len() as u16 + 2), Constraint::Min(4)]).areas(a);
 
     let mut title = vec!["Context".bold(), format!("  request of {}", clock(t.start)).into()];
-    if !t.from.is_empty() {
-        title.push(format!(" for {}", t.from).fg(DIM));
+    if !program(&t.who, &t.from).is_empty() {
+        title.push(format!(" for {}", program(&t.who, &t.from)).fg(DIM));
     }
     if chosen > 0 {
         title.push("  looking back, gg follows".fg(WARN));
     }
-    let b = panel(title);
+    let b = panel(title, top.width);
     let r = b.inner(top);
     f.render_widget(b, top);
     let w = r.width.saturating_sub(2) as usize;
@@ -184,7 +199,7 @@ pub fn draw(f: &mut Frame, a: Rect, talks: &[Arc<Talk>], chosen: usize, n_ctx: u
         s.push(format!("{about}{} tokens", count(full as u64)).into());
     }
     s.push(format!("  {} prompt + {} answer", count(p.sum as u64), count(p.answer as u64)).fg(DIM));
-    l.push(s.into());
+    l.push(fitted(s, r.width as usize));
     // the prompt from its beginning to its end, and below it what was in the cache
     let mut cells = vec![];
     let mut done = 0.0;
@@ -211,61 +226,81 @@ pub fn draw(f: &mut Frame, a: Rect, talks: &[Arc<Talk>], chosen: usize, n_ctx: u
             l.push(s.fg(DIM).into());
         }
     }
-    l.push("".into());
+    if !tight {
+        l.push("".into());
+    }
     let most = kinds.iter().map(|k| k.1).fold(1.0, f64::max);
     for ((name, c), (n, tok)) in KINDS.iter().zip(kinds).filter(|k| k.1.0 > 0) {
         let what = if *name == "pictures" { "picture" } else { "message" };
-        let mut s = vec![format!(" ■ {name:<18}").fg(*c), format!("{:>7} {:>4.0}%  ", count(tok as u64), tok * 100.0 / p.sum.max(1.0)).bold()];
+        let mut s = vec![format!(" ■ {name:<18}").fg(*c), format!("{:>7} {:>5}  ", count(tok as u64), percent(tok, p.sum)).bold()];
         s.push(format!("{:<13}", format!("{n} {what}{}", if n == 1 { "" } else { "s" })).fg(DIM));
         s.push("━".repeat((tok / most * w.saturating_sub(50) as f64) as usize).fg(*c));
         l.push(s.into());
     }
     f.render_widget(Paragraph::new(l), r);
-    f.render_widget(Paragraph::new(why).block(panel("Cache".bold())), mid);
+    f.render_widget(
+        Paragraph::new(why.into_iter().map(|l| fitted(l, mid.width.saturating_sub(2) as usize)).collect::<Vec<_>>()).block(panel("Cache".bold(), mid.width)),
+        mid,
+    );
 
-    let [left, right] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(low);
+    // what the messages begin with needs the room
+    let [left, right] = Layout::horizontal([Constraint::Length((low.width * 2 / 5).max(37)), Constraint::Fill(1)]).areas(low);
     // the requests, the newest first
     let vis = left.height.saturating_sub(3) as usize;
     let from = from_row(chosen, vis, talks.len());
+    let w = [Constraint::Length(8), Constraint::Length(7), Constraint::Length(6), Constraint::Fill(1)];
+    let room = widths(&w, 1, left.width.saturating_sub(2))[3];
+    // in a narrow column only what tells them apart
+    let brief = |s: &str| -> String {
+        let short = s.strip_prefix("the prompt ").or(s.strip_prefix("the "));
+        short.filter(|_| room < 23).unwrap_or(s).into()
+    };
     let rows = talks.iter().rev().enumerate().skip(from).take(vis).map(|(i, t)| {
         let u = t.usage.as_ref();
         let c = t.change.as_ref().map(|c| cache::verdict(c, u));
         let n = total(u).map_or_else(|| format!("~{}", count(parts(t, ratio).sum as u64)), |n| count(n as u64));
         let part = u.filter(|u| u.cached + u.read > 0).map_or("–".into(), |u| format!("{:.0}%", u.cached as f64 * 100.0 / (u.cached + u.read) as f64));
-        let r = Row::new(vec![
-            Span::raw(clock(t.start)),
+        let cells: Vec<Line> = vec![
+            clock(t.start).into(),
             n.into(),
             part.into(),
-            match c {
-                Some(c) if c.bad => format!("↻ {}", c.text).fg(WARN),
-                Some(c) => c.text.fg(DIM),
-                None if t.all.is_empty() => "the prompt was not seen".fg(DIM),
-                None => "first request".fg(DIM),
-            },
-        ]);
-        if i == chosen { r.style(Style::new().reversed()) } else { r }
+            fitted(
+                match c {
+                    Some(c) if c.bad => format!("↻ {}", brief(&c.text)).fg(WARN),
+                    Some(c) => brief(&c.text).fg(DIM),
+                    None if t.all.is_empty() => brief("the prompt was not seen").fg(DIM),
+                    None => "first request".fg(DIM),
+                },
+                room,
+            ),
+        ];
+        table_row(cells, i == chosen)
     });
-    let w = [Constraint::Length(8), Constraint::Length(8), Constraint::Length(6), Constraint::Fill(1)];
-    let head = Row::new(["start", "prompt", "cached", "compared with before"]).fg(DIM);
-    f.render_widget(Table::new(rows, w).header(head).block(panel(vec!["Requests".bold(), position(from, vis, talks.len())])), left);
+    let head = Row::new(["start", "prompt", "cached", if room < 20 { "compared" } else { "compared with before" }]).fg(DIM);
+    f.render_widget(Table::new(rows, w).header(head).block(panel(vec!["Requests".bold(), position(from, vis, talks.len())], left.width)), left);
     let bar = draw_bar(f, left, 1, from, vis, talks.len());
 
     // what takes the most room
     let mut big: Vec<(usize, f64)> = p.each.iter().enumerate().map(|(i, e)| (i, e.1)).collect();
     big.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let w =
+        [Constraint::Length(6), Constraint::Length(3), Constraint::Length(if right.width < 70 { 12 } else { 17 }), Constraint::Length(4), Constraint::Fill(1)];
+    let cols = widths(&w, 1, right.width.saturating_sub(2));
     let rows = big.iter().take(right.height.saturating_sub(3) as usize).map(|&(i, n)| {
         let k = KINDS[p.each[i].0];
         Row::new(vec![
-            count(n as u64).bold(),
-            format!("{:.0}%", n * 100.0 / p.sum.max(1.0)).into(),
-            k.0.fg(k.1),
-            format!("{}", i + 1).fg(DIM),
-            one_line(&t.all[i].1).into(),
+            count(n as u64).bold().into(),
+            percent(n, p.sum).into(),
+            fitted(k.0.fg(k.1), cols[2]),
+            format!("{}", i + 1).fg(DIM).into(),
+            fitted(one_line(&t.all[i].1), cols[4]),
         ])
     });
-    let w = [Constraint::Length(7), Constraint::Length(4), Constraint::Length(17), Constraint::Length(4), Constraint::Fill(1)];
     let head = Row::new(["tokens", "", "kind", "no.", "begins with"]).fg(DIM);
-    f.render_widget(Table::new(rows, w).header(head).block(panel(vec!["Biggest messages".bold(), "  estimated from their length".fg(DIM)])), right);
+    f.render_widget(
+        Table::new(rows, w).header(head).block(panel(vec!["Biggest messages".bold(), "  estimated from their length".fg(DIM)], right.width)),
+        right,
+    );
     (bar, Rect::new(left.x, left.y + 2, left.width, vis as u16).intersection(left), from)
 }
 

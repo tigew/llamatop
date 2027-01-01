@@ -205,6 +205,10 @@ pub fn title(s: &str) -> String {
         }
         rest = rest[i + end.len()..].trim_start();
     }
+    // a note of the program on a line of its own
+    if let Some((_, t)) = rest.split_once('\n').filter(|(l, t)| l.starts_with('[') && l.trim_end().ends_with(']') && !t.trim().is_empty()) {
+        rest = t.trim_start();
+    }
     if rest.starts_with("# AGENTS.md") {
         return String::new();
     }
@@ -276,6 +280,7 @@ mod tests {
         assert_eq!(title("<system-reminder>\nToday: x\n</system-reminder>\n\n fix it\nplease"), "fix it");
         assert_eq!(title("<environment_context>\n  <cwd>/x</cwd>\n shell\n</environment_context>"), "");
         assert_eq!(title("# AGENTS.md instructions for /x\n\nbe nice"), "");
+        assert_eq!((title("[App: sent by \"x\", not the user.]\n\nRead it"), title("[a]")), ("Read it".into(), "[a]".into()));
         assert_eq!((title("\"do it\""), title("\"a\" or \"b\"")), ("do it".into(), "\"a\" or \"b\"".into()));
         assert_eq!((title("<task>\nfind it\n</task>"), title("<x>\nfix it"), title("a < b")), ("find it".into(), "fix it".into(), "a < b".into()));
     }

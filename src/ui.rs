@@ -5,7 +5,7 @@ use crate::advice::{self, Facts, Level, Tip};
 use crate::command::Watcher;
 use crate::far::Machine;
 use crate::history::{Group, Setup};
-use crate::live::{Feed, Move, Take, sign_at};
+use crate::live::{Move, Take, shorten, sign_at};
 use crate::logs::{Line as LogLine, Req, Totals};
 use crate::runs::{self, Book, Places};
 use crate::server::{self, Health, Info, Slot};
@@ -13,6 +13,7 @@ use crate::starts::{self, Report, Start};
 use crate::system::Proc;
 use crate::tap::{End, Kind, Note, Talk};
 use crate::tree::{self, Pick, Place, Side};
+use crate::wall::{Around, Wall};
 use crate::watch::{self, Look, Notice, Watch};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::prelude::*;
@@ -22,6 +23,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthStr;
 
 pub const GEN: Color = Color::Cyan;
 pub const PROMPT: Color = Color::Magenta;
@@ -144,6 +146,8 @@ enum Click {
 /// rows for one step of the wheel, and columns to the side
 const WHEEL: isize = 3;
 const SIDE: isize = 8;
+/// stands for Ctrl-w as the first key of a pair
+const WINDOW: char = '\x17';
 
 pub struct App {
     view: View,
@@ -189,7 +193,7 @@ pub struct App {
     dragging: bool,
     /// the text itself is being pulled, from here
     pulled: Option<(u16, u16)>,
-    feed: Feed,
+    feed: Wall,
     /// the tree of the tabs about requests, and that of the history
     sides: [Side; 2],
     tree_on: bool,
@@ -200,7 +204,8 @@ pub struct App {
     zoom: usize,
     interval: f64,
     paused: bool,
-    help: bool,
+    /// the keys are on the screen, from this line on
+    help: Option<usize>,
     problems_only: bool,
     search: String,
     typing: bool,
@@ -217,7 +222,7 @@ impl App {
 
     /// Where the pictures belong, after a drawing.
     pub fn pictures(&mut self) -> Vec<crate::sharp::Spot> {
-        std::mem::take(&mut self.feed.spots)
+        self.feed.spots()
     }
 
     /// Notices are sent for answers that took `notify` seconds. None: no notices at all.
@@ -249,7 +254,7 @@ impl App {
             sign: Rect::ZERO,
             dragging: false,
             pulled: None,
-            feed: Feed::default(),
+            feed: Wall::default(),
             sides: [Side::default(), Side::folded()],
             tree_on: true,
             in_tree: false,
@@ -258,7 +263,7 @@ impl App {
             zoom: 0,
             interval,
             paused: false,
-            help: false,
+            help: None,
             problems_only: false,
             search: String::new(),
             typing: false,
@@ -518,16 +523,29 @@ impl App {
         // also while the screen is held still
         self.take_talks(shared);
         if self.paused && self.tab == LIVE {
-            self.feed.advance(&self.view.talks, None, Instant::now());
+            self.advance(HashMap::new());
         }
     }
 
-    /// The text of what is chosen in the tree. Returns how far the prompt is read, if that is clear.
-    fn take_talks(&mut self, shared: &Mutex<Shared>) -> Option<f64> {
-        self.index()?;
+    /// Moves the text on that is shown on the Live tab.
+    fn advance(&mut self, parts: HashMap<u64, f64>) {
+        let v = &self.view;
+        let busy = |s: &ServerView| s.slots.iter().filter(|s| s.busy).count();
+        let servers = v.servers.iter().map(|s| (s.info.place(), busy(s))).collect();
+        let x = Around { tree: &self.sides[0].tree, servers, parts, now: v.now };
+        self.feed.advance(&v.talks, &x, Instant::now());
+    }
+
+    /// All of a server is chosen, or everything. Without text there was no request yet.
+    fn whole_server(&self) -> bool {
+        self.sides.first().is_none_or(|s| matches!(s.pick, Pick::All | Pick::Server(_)))
+    }
+
+    /// The text of what is chosen in the tree. Returns how far the prompts are read, where that is clear.
+    fn take_talks(&mut self, shared: &Mutex<Shared>) -> HashMap<u64, f64> {
         let servers = shared.lock().unwrap().servers.clone();
-        if servers.is_empty() {
-            return None;
+        if self.index().is_none() || servers.is_empty() {
+            return HashMap::new();
         }
         let side = &self.sides[0];
         let (mut talks, mut notes) = (vec![], vec![]);
@@ -541,13 +559,16 @@ impl App {
         }
         talks.sort_by(|a, b| a.start.total_cmp(&b.start));
         self.all_talks = talks.len();
-        let reads = |t: &&Arc<Talk>| t.end.is_none() && t.first.is_none();
-        let reading: Vec<String> = talks.iter().filter(reads).map(|t| t.who.place.clone()).collect();
-        talks.retain(|t| side.tree.covers(&side.pick, &t.who));
-        let mut shown = talks.iter().filter(reads);
         // it must be clear which request of the log it is
-        let one = shown.next().filter(|_| shown.next().is_none()).map(|t| &t.who.place).filter(|p| reading.iter().filter(|r| r == p).count() == 1);
-        let part = one.and_then(|p| read_part(self.view.servers.iter().find(|s| s.info.place() == *p)?));
+        let mut parts = HashMap::new();
+        for s in &self.view.servers {
+            let place = s.info.place();
+            let mut reading = talks.iter().filter(|t| t.end.is_none() && t.first.is_none() && t.who.place == place);
+            if let (Some(t), None, Some(p)) = (reading.next(), reading.next(), read_part(s)) {
+                parts.insert(t.id, p);
+            }
+        }
+        talks.retain(|t| side.tree.covers(&side.pick, &t.who));
         let v = &mut self.view;
         v.talks = talks;
         let on = notes.iter().any(|n| n.1 == Note::On);
@@ -562,7 +583,7 @@ impl App {
         let first = |f: fn(&Note) -> bool| notes.iter().find(|n| f(&n.1));
         let note = first(|n| *n == Note::On).or(first(|n| matches!(n, Note::NeedsGrant(_)))).or(notes.first());
         v.note = note.map(|n| n.1.clone()).unwrap_or_default();
-        part
+        parts
     }
 
     fn tree_key(&mut self, code: KeyCode, ctrl: bool, shared: &Mutex<Shared>) -> bool {
@@ -648,15 +669,15 @@ impl App {
         if self.index().is_none() || !shown {
             return;
         }
-        let part = self.take_talks(shared);
+        let parts = self.take_talks(shared);
         self.view.now = crate::now();
         let v = &self.view;
         // no two requests have the same number, whatever server they are for
-        self.feed.runs = v.servers.iter().flat_map(|s| self.commands.runs(number_of(&s.info.place()))).collect();
-        self.feed.loops = self.loops.iter().map(|l| (l.0.1, l.1.clone())).collect();
-        self.feed.names = self.names();
+        self.feed.runs = Arc::new(v.servers.iter().flat_map(|s| self.commands.runs(number_of(&s.info.place()))).collect());
+        self.feed.loops = Arc::new(self.loops.iter().map(|l| (l.0.1, l.1.clone())).collect());
+        self.feed.names = Arc::new(self.names());
         if self.tab == LIVE {
-            self.feed.advance(&v.talks, part, Instant::now());
+            self.advance(parts);
         } else if self.tab == RUNS {
             let n = self.run.and_then(|id| self.book.runs().iter().position(|r| r.id == id));
             self.scroll[RUNS] = n.unwrap_or(0);
@@ -695,9 +716,28 @@ impl App {
             }
             return false;
         }
-        if self.help {
-            self.help = false;
-            return k.code == KeyCode::Char('q');
+        if let Some(n) = &mut self.help {
+            // a small window does not show all of them at once
+            match k.code {
+                KeyCode::Char('j') | KeyCode::Down => *n += 1,
+                KeyCode::Char('k') | KeyCode::Up => *n = n.saturating_sub(1),
+                KeyCode::PageDown | KeyCode::Char('f' | 'd') if ctrl || k.code == KeyCode::PageDown => *n += 10,
+                KeyCode::PageUp | KeyCode::Char('b' | 'u') if ctrl || k.code == KeyCode::PageUp => *n = n.saturating_sub(10),
+                _ => {
+                    self.help = None;
+                    return k.code == KeyCode::Char('q');
+                }
+            }
+            return false;
+        }
+        if self.tab == LIVE && ctrl && k.code == KeyCode::Char('w') {
+            self.first = Some(WINDOW);
+            return false;
+        }
+        if self.tab == LIVE && self.first == Some(WINDOW) {
+            self.first = None;
+            self.window_key(k.code);
+            return false;
         }
         if self.in_tree && self.side().is_some() && self.tree_key(k.code, ctrl, shared) {
             return false;
@@ -731,6 +771,25 @@ impl App {
             (_, code) => return self.command(code, shared),
         }
         false
+    }
+
+    /// The second key after Ctrl-w, as in vim. The tree is at the left of the windows.
+    fn window_key(&mut self, k: KeyCode) {
+        let (x, y) = match k {
+            KeyCode::Char('h') | KeyCode::Left => (-1, 0),
+            KeyCode::Char('l') | KeyCode::Right => (1, 0),
+            KeyCode::Char('k') | KeyCode::Up => (0, -1),
+            KeyCode::Char('j') | KeyCode::Down => (0, 1),
+            KeyCode::Char('w') => return self.feed.next(1),
+            KeyCode::Char('W' | 'p') => return self.feed.next(-1),
+            KeyCode::Char('o' | '_' | '|' | '=') => return self.feed.enlarge(),
+            _ => return,
+        };
+        if self.in_tree {
+            self.in_tree = x != 1;
+        } else if !self.feed.beside(x, y) && x == -1 && self.side().is_some() {
+            (self.tree_on, self.in_tree) = (true, true);
+        }
     }
 
     fn talks(&self) -> &[Arc<Talk>] {
@@ -768,7 +827,7 @@ impl App {
         // some terminals keep the wheel with Shift or Ctrl for themselves, so the lower border does it too
         // one after the other where a row is chosen
         let step = if self.tab >= CONTEXT { 1 } else { WHEEL };
-        if let Some(n) = self.side().filter(|&n| !self.help && self.sides[n].contains(m.column, m.row)) {
+        if let Some(n) = self.side().filter(|&n| self.help.is_none() && self.sides[n].contains(m.column, m.row)) {
             match m.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
                     (self.typing, self.dragging, self.pulled) = (false, false, None);
@@ -781,6 +840,20 @@ impl App {
                 _ => {}
             }
             return false;
+        }
+        let wheel = matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown | MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight);
+        let down = matches!(m.kind, MouseEventKind::Down(_));
+        // the window under the mouse is the one that it means
+        if self.tab == LIVE && self.help.is_none() && (wheel || down) {
+            let done = self.feed.point(m.column, m.row, m.kind == MouseEventKind::Down(MouseButton::Left));
+            (self.bar, self.sign) = (self.feed.bar(), self.feed.sign());
+            if down {
+                self.in_tree = false;
+            }
+            if done {
+                (self.typing, self.dragging, self.pulled) = (false, false, None);
+                return false;
+            }
         }
         let sideways = !m.modifiers.is_empty() || !self.sign.is_empty() && m.row == self.sign.y;
         match m.kind {
@@ -799,10 +872,17 @@ impl App {
                     }
                 }
             }
-            MouseEventKind::Down(MouseButton::Right) if self.tab == LIVE && !self.help => self.copy(Take::At(m.column, m.row)),
+            MouseEventKind::Down(MouseButton::Right) if self.tab == LIVE && self.help.is_none() => self.copy(Take::At(m.column, m.row)),
             MouseEventKind::Up(_) => (self.dragging, self.pulled) = (false, None),
             // the help lies on top of what would move
-            _ if self.help => {}
+            _ if self.help.is_some() => {
+                let n = self.help.as_mut().unwrap();
+                match m.kind {
+                    MouseEventKind::ScrollUp => *n = n.saturating_sub(WHEEL as usize),
+                    MouseEventKind::ScrollDown => *n += WHEEL as usize,
+                    _ => {}
+                }
+            }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if self.tab == RUNS && self.places.lower.contains((m.column, m.row).into()) => {
                 self.go_step(if m.kind == MouseEventKind::ScrollUp { -1 } else { 1 })
             }
@@ -817,8 +897,7 @@ impl App {
 
     fn click(&mut self, x: u16, y: u16, shared: &Mutex<Shared>) -> bool {
         (self.dragging, self.pulled) = (false, None);
-        if self.help {
-            self.help = false;
+        if self.help.take().is_some() {
             return false;
         }
         // it goes on with what was typed
@@ -921,12 +1000,12 @@ impl App {
     fn command(&mut self, code: KeyCode, shared: &Mutex<Shared>) -> bool {
         match code {
             KeyCode::Char('q') => return true,
-            KeyCode::Esc if self.tab == LIVE => self.feed.stop_search(),
+            KeyCode::Esc if self.tab == LIVE => self.feed.leave(),
             KeyCode::Esc => {
                 self.search.clear();
                 self.problems_only = false;
             }
-            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('?') => self.help = Some(0),
             KeyCode::Char(c @ '1'..='8') => self.tab = c as usize - '1' as usize,
             KeyCode::Tab => self.tab = (self.tab + 1) % TABS.len(),
             KeyCode::BackTab => self.tab = (self.tab + TABS.len() - 1) % TABS.len(),
@@ -1031,7 +1110,7 @@ pub fn to_text(app: &mut App, w: u16, h: u16) -> String {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    app.feed.spots.clear();
+    app.feed.spots();
     app.clicks.clear();
     app.bar = None;
     app.sign = Rect::ZERO;
@@ -1104,14 +1183,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 (app.bar, app.page) = (bar, rows.height as usize);
                 rows_to_click(&mut app.clicks, rows, from);
             }
-            LIVE | CONTEXT if app.view.talks.is_empty() && app.all_talks > 0 && app.view.note != Note::Elsewhere => {
+            LIVE | CONTEXT if app.view.talks.is_empty() && app.all_talks > 0 && app.view.note != Note::Elsewhere && !app.whole_server() => {
                 let t = "\n The text of this part of the tree is not kept any more.\n The Runs and History tabs still have its numbers.";
                 let title = if app.tab == LIVE { "Live" } else { "Context" };
-                f.render_widget(Paragraph::new(t).fg(DIM).wrap(Wrap { trim: false }).block(panel(title.bold())), body);
+                f.render_widget(Paragraph::new(t).fg(DIM).wrap(Wrap { trim: false }).block(panel(title.bold(), body.width)), body);
             }
             CONTEXT => crate::live::explain_to(f, body, "Context", &app.view.note),
             _ => {
-                (app.feed.sharp, app.feed.cell) = (app.sharp, app.cell);
+                (app.feed.sharp, app.feed.cell, app.feed.away) = (app.sharp, app.cell, app.in_tree);
                 // at least the progress of those without text
                 let mut body = body;
                 for (s, p) in app.view.servers.iter().zip(&app.view.places).filter(|x| app.view.mute.contains(&x.1.id)) {
@@ -1124,18 +1203,18 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     body = text;
                 }
                 app.feed.draw(f, body, &app.view.note, &app.view.talks, app.view.now);
-                app.bar = app.feed.bar;
-                app.sign = app.feed.sign;
+                app.bar = app.feed.bar();
+                app.sign = app.feed.sign();
             }
         },
     }
     let lines: Vec<Line> = alerts.iter().take(3).map(|(c, t)| Line::from(vec![" ▲ ".fg(*c).bold(), Span::raw(t.clone()).fg(*c)])).collect();
     f.render_widget(Paragraph::new(lines), alert);
     draw_foot(f, foot, app);
-    if app.help {
-        draw_help(f, area);
+    if let Some(n) = &mut app.help {
+        draw_help(f, area, n);
         // they would lie on top of it
-        app.feed.spots.clear();
+        app.feed.spots();
     }
 }
 
@@ -1257,7 +1336,7 @@ fn draw_head(f: &mut Frame, a: Rect, app: &mut App, idx: Option<usize>) {
             l.push("  ·".fg(DIM));
         }
         l.pop();
-        lines.push(l.into());
+        lines.push(fitted(l, a.width as usize));
     } else if let Some(i) = idx {
         let s = &app.view.servers[i];
         let (st, c) = state(s);
@@ -1294,7 +1373,11 @@ fn draw_head(f: &mut Frame, a: Rect, app: &mut App, idx: Option<usize>) {
         p.extend(s.info.unit.clone());
         p.extend(s.props["model_ftype"].as_str().map(crate::logs::sanitize));
         p.extend(s.props["build_info"].as_str().map(|b| format!("build {}", crate::logs::sanitize(b))));
-        lines.push(Line::from(format!("   {}", p.join("  ·  "))).fg(DIM));
+        // the less important ones are behind
+        while p.len() > 1 && p.iter().map(|x| x.width() + 5).sum::<usize>() > a.width as usize + 1 {
+            p.pop();
+        }
+        lines.push(fitted(format!("   {}", p.join("  ·  ")).fg(DIM), a.width as usize));
     }
     f.render_widget(Paragraph::new(lines), a);
 }
@@ -1337,6 +1420,9 @@ fn draw_foot(f: &mut Frame, a: Rect, app: &mut App) {
             ("jk", if app.tab >= CONTEXT { "choose" } else { "scroll" }),
             ("{}", "request"),
             ("Enter", "show its text"),
+            (".", "next window"),
+            ("Enter ", if app.feed.is_big() { "all windows" } else { "enlarge" }),
+            ("v", if app.feed.joined { "windows" } else { "one text" }),
             ("space", "pause"),
             ("z", "zoom"),
             ("/", if app.tab == LIVE { "search" } else { "search log" }),
@@ -1346,18 +1432,21 @@ fn draw_foot(f: &mut Frame, a: Rect, app: &mut App) {
             ("S", "save"),
             ("f", "raw"),
             ("o", "outline"),
+            ("x", "why"),
             ("t", "who"),
             ("T", if app.tree_on { "hide tree" } else { "show tree" }),
-            ("w", if app.feed.wrap { "unwrap" } else { "wrap" }),
+            ("w", if app.feed.wraps() { "unwrap" } else { "wrap" }),
             ("i", "pictures"),
             ("m", if app.mouse { "select text" } else { "use mouse" }),
         ] {
             // only where it does something
             let live = app.tab == LIVE;
             let nothing = match k {
-                "f" | "i" | "o" | "w" | "c" | "y" => !live,
+                "f" | "i" | "o" | "x" | "w" | "c" | "y" => !live,
                 "t" | "T" => app.side().is_none(),
                 "S" => !live && app.tab != CONTEXT,
+                "." | "Enter " => !live || !app.feed.has_more(),
+                "v" => !live || !app.feed.is_split() && !app.feed.joined,
                 "{}" | "Enter" => app.tab != RUNS,
                 "z" | "e" => live || app.tab >= CONTEXT,
                 "/" => app.tab >= CONTEXT,
@@ -1370,12 +1459,16 @@ fn draw_foot(f: &mut Frame, a: Rect, app: &mut App) {
             }
             let key = match k {
                 "space" => Some(KeyCode::Char(' ')),
-                "Enter" => Some(KeyCode::Enter),
+                "Enter" | "Enter " => Some(KeyCode::Enter),
                 "jk" | "1-8" | "{}" => None,
                 "hl" => Some(KeyCode::Right),
                 k => k.chars().next().map(KeyCode::Char),
             };
+            let k = k.trim_end();
             let w = Span::raw(format!(" {k} {t} ")).width() as u16;
+            if x + w > a.right() + 1 {
+                break;
+            }
             if let Some(key) = key {
                 app.clicks.push((Rect::new(x, a.y, w, 1), Click::Key(key)));
             }
@@ -1388,7 +1481,7 @@ fn draw_foot(f: &mut Frame, a: Rect, app: &mut App) {
     f.render_widget(Paragraph::new(l), a);
 }
 
-fn draw_help(f: &mut Frame, area: Rect) {
+fn draw_help(f: &mut Frame, area: Rect, from: &mut usize) {
     let rows = [
         ("1-8, Tab, gt gT", "switch the tab"),
         ("h l, ← →", "switch the server"),
@@ -1401,6 +1494,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("[[ ]]", "live: request before, after"),
         ("t, then j k h l", "tree: choose, fold; the tab shows only that part"),
         ("T", "tree: show or hide it"),
+        (". ,", "live: next window, window before"),
+        ("^w, then h j k l", "live: the window at this side, or the tree"),
+        ("Enter", "live: all the room for this window, and back"),
+        ("v", "live: a window for each session, or one text"),
         ("H L, 0 $", "live, log: sideways, to the start, to the end"),
         ("/ n N", "live: search, next and previous match"),
         ("c", "live: copy the code on the screen"),
@@ -1410,6 +1507,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("z", "seconds per column in the charts"),
         ("space", "hold the screen still"),
         ("f", "live: formatted or raw text"),
+        ("x", "live: which rule made each row, and what looks wrong"),
         ("i", "live: load pictures from the web"),
         ("o", "live: show or hide the outline"),
         ("w", "live: wrap long lines of code"),
@@ -1422,6 +1520,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
     let mut t: Vec<Line> = rows.iter().map(|(k, d)| Line::from(vec![format!(" {k:<18}").bold(), (*d).into()])).collect();
     t.push("".into());
     t.push(" Mouse: wheel, tabs, servers, scroll bars, outline, footer, rows.".fg(DIM).into());
+    t.push(" A click on the title of a window enlarges it.".fg(DIM).into());
     t.push(" The right button copies the code or text under it.".fg(DIM).into());
     t.push(" Sideways: pull at the text, or use the wheel on the lower border.".fg(DIM).into());
     t.push(" It only watches. Slots are read while the server".fg(DIM).into());
@@ -1429,11 +1528,64 @@ fn draw_help(f: &mut Frame, area: Rect) {
     let (w, h) = (70.min(area.width), (t.len() as u16 + 2).min(area.height));
     let r = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
     f.render_widget(Clear, r);
-    f.render_widget(Paragraph::new(t).block(panel("Keys")), r);
+    let (vis, n) = (h.saturating_sub(2) as usize, t.len());
+    *from = (*from).min(n.saturating_sub(vis));
+    let mut title = vec!["Keys".bold()];
+    if vis < n {
+        title.extend([position(*from, vis, n), "  j k scrolls".fg(DIM)]);
+    }
+    f.render_widget(Paragraph::new(t.into_iter().skip(*from).collect::<Vec<_>>()).block(panel(title, w)), r);
+    draw_bar(f, r, 0, *from, vis, n);
 }
 
-pub fn panel<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
-    let mut t: Line = title.into();
+/// As much of a line as there is room for, with a sign if something is missing.
+pub fn fitted<'a>(l: impl Into<Line<'a>>, w: usize) -> Line<'a> {
+    cut_line(l.into(), w, "…".into())
+}
+
+fn cut_line<'a>(mut l: Line<'a>, w: usize, sign: Span<'a>) -> Line<'a> {
+    if l.width() <= w {
+        return l;
+    }
+    let mut room = w.saturating_sub(1);
+    for s in &mut l.spans {
+        if s.width() > room {
+            s.content = shorten(&s.content, room).into();
+        }
+        room -= s.width();
+    }
+    if w > 0 {
+        // it looks like what it stands behind
+        let st = l.spans.iter().rev().find(|s| !s.content.is_empty()).map_or(Style::new(), |s| s.style);
+        l.spans.push(Span::styled(sign.content, st.patch(sign.style)));
+    }
+    l
+}
+
+/// The widths that a table gives to its columns.
+pub fn widths(w: &[Constraint], spacing: u16, room: u16) -> Vec<usize> {
+    Layout::horizontal(w).spacing(spacing).split(Rect::new(0, 0, room, 1)).iter().map(|r| r.width as usize).collect()
+}
+
+/// A row of a table. The chosen one is turned around as a whole: with their own colours the
+/// cells would become a patchwork. Pieces that say `not_reversed` stay.
+pub fn table_row<'a>(cells: Vec<Line<'a>>, chosen: bool) -> Row<'a> {
+    if !chosen {
+        return Row::new(cells);
+    }
+    let plain = |mut l: Line<'a>| {
+        for s in l.spans.iter_mut().filter(|s| !s.style.sub_modifier.contains(Modifier::REVERSED)) {
+            (s.style.fg, s.style.bg) = (None, None);
+        }
+        l.style.fg = None;
+        l
+    };
+    Row::new(cells.into_iter().map(plain).collect::<Vec<_>>()).style(Style::new().reversed())
+}
+
+/// A frame for `w` columns.
+pub fn panel<'a>(title: impl Into<Line<'a>>, w: u16) -> Block<'a> {
+    let mut t = fitted(title, w.saturating_sub(4) as usize);
     t.spans.insert(0, " ".into());
     t.spans.push(" ".into());
     Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(DIM)).title(t)
@@ -1444,32 +1596,28 @@ pub fn panel<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
 /// One line for each server.
 fn draw_servers(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
     let v = &app.view;
-    let wide = a.width >= 110;
+    let w = [20, if a.width >= 110 { 14 } else { 0 }, 13, 5, 13, 5].map(Constraint::Length);
+    let there = |i: usize| i != 1 || a.width >= 110;
+    let w: Vec<Constraint> = [&w[..], &[Constraint::Fill(1)]].concat().into_iter().enumerate().filter(|c| there(c.0)).map(|c| c.1).collect();
+    let cols = widths(&w, 1, a.width.saturating_sub(2));
     let rows = v.servers.iter().zip(&v.places).enumerate().map(|(n, (s, p))| {
         let m = hardware(v, s);
         let g = m.gpus.first();
-        let row = Row::new(vec![
-            Line::from(vec![" ● ".fg(state(s).1), p.name.clone().bold()]),
+        let model = model_name(&s.info, &s.props);
+        let cells = vec![
+            fitted(vec![" ● ".fg(state(s).1), p.name.clone().bold()], cols[0]),
             p.about.clone().into(),
             p.state.0.clone().fg(p.state.1).into(),
             g.map_or(String::new(), |g| format!("{}%", g.util)).into(),
             g.map_or(String::new(), |g| of(g.mem_used, g.mem_total)).into(),
             g.and_then(|g| g.temp).map_or(String::new(), |t| format!("{t}°C")).into(),
-            Line::from(model_name(&s.info, &s.props)).fg(DIM),
-        ]);
-        if n == i { row.style(Style::new().add_modifier(Modifier::REVERSED)) } else { row }
+            fitted(model.fg(DIM), cols[cols.len() - 1]),
+        ];
+        table_row(cells.into_iter().enumerate().filter(|c| there(c.0)).map(|c| c.1).collect(), n == i)
     });
-    let w = [
-        Constraint::Length(20),
-        Constraint::Length(if wide { 14 } else { 0 }),
-        Constraint::Length(13),
-        Constraint::Length(5),
-        Constraint::Length(20),
-        Constraint::Length(6),
-        Constraint::Fill(1),
-    ];
-    let head = Row::new(["   server", "card", "now", "GPU", "VRAM", "temp", "model"]).fg(DIM);
-    let b = panel(vec!["Servers".bold(), "  h l to choose, the rest of this tab is about that one".fg(DIM)]);
+    let head = ["   server", "card", "now", "GPU", "VRAM", "temp", "model"];
+    let head = Row::new(head.into_iter().enumerate().filter(|c| there(c.0)).map(|c| c.1)).fg(DIM);
+    let b = panel(vec!["Servers".bold(), "  h l to choose, the rest of this tab is about that one".fg(DIM)], a.width);
     f.render_widget(Table::new(rows, w).header(head).column_spacing(1).block(b), a);
     let n = v.servers.len() as u16;
     app.clicks.extend((0..n.min(a.height.saturating_sub(3))).map(|y| (Rect::new(a.x, a.y + 2 + y, a.width, 1), Click::Server(y as usize))));
@@ -1518,7 +1666,7 @@ fn draw_speed(f: &mut Frame, a: Rect, app: &App, name: &'static str, h: &VecDequ
         t.push(format!("  peak {}", speed(peak as f64)).fg(DIM));
         t.push(format!("  {}/col", dur(step as f64 * app.interval)).fg(DIM));
     }
-    let b = panel(t);
+    let b = panel(t, a.width);
     let inner = b.inner(a);
     f.render_widget(b, a);
     bars(f.buffer_mut(), inner, &cols, peak, c);
@@ -1669,7 +1817,7 @@ fn draw_hardware(f: &mut Frame, a: Rect, v: &Machine, s: Option<&ServerView>) {
     } else if s.is_some_and(|s| s.info.pid.is_none()) {
         title.push("  of this machine, not the server".fg(DIM));
     }
-    let b = panel(title);
+    let b = panel(title, a.width);
     let inner = b.inner(a);
     f.render_widget(b, a);
     let n = out.len() as u16;
@@ -1688,7 +1836,7 @@ fn draw_slots(f: &mut Frame, a: Rect, s: &ServerView, name: Option<&str>, now: f
     if let Some(d) = s.metrics.as_ref().and_then(|m| m.get("requests_deferred")).filter(|&&d| d > 0.0) {
         t.push(format!("  {d:.0} waiting").fg(WARN));
     }
-    let b = panel(t);
+    let b = panel(t, a.width);
     if s.slots.is_empty() {
         let msg = match (&s.health, &s.slots_note) {
             (Health::Unreachable(e), _) => e.clone(),
@@ -1704,13 +1852,29 @@ fn draw_slots(f: &mut Frame, a: Rect, s: &ServerView, name: Option<&str>, now: f
         f.render_widget(Paragraph::new(format!(" {msg}")).fg(DIM).block(b), a);
         return;
     }
+    // on a narrow screen without the number of the task, and the context without its bar
+    let narrow = a.width < 100;
+    let w = [
+        Constraint::Length(4),
+        Constraint::Length(8),
+        Constraint::Length(if narrow { 0 } else { 8 }),
+        Constraint::Fill(if narrow { 1 } else { 3 }),
+        Constraint::Length(7),
+        Constraint::Length(8),
+        if narrow { Constraint::Length(17) } else { Constraint::Fill(3) },
+    ];
+    let there = move |i: usize| i != 2 || !narrow;
+    let w: Vec<Constraint> = w.into_iter().enumerate().filter(|c| there(c.0)).map(|c| c.1).collect();
+    let row = move |cells: Vec<Line<'static>>| Row::new(cells.into_iter().enumerate().filter(|c| there(c.0)).map(|c| c.1));
+    let room = widths(&w, 1, a.width.saturating_sub(2))[if narrow { 2 } else { 3 }];
     let rows = s.slots.iter().map(|x| {
         let r = s.active.iter().find(|r| r.slot == x.id);
         let ctx = x.tokens as f64 / x.n_ctx.max(1) as f64;
-        let mut c: Vec<Span> = gauge(ctx, 10, level(ctx, 0.8, 0.95));
-        c.push(format!(" {}/{} {:.0}%", count(x.tokens), count(x.n_ctx), ctx * 100.0).into());
+        let mut c: Vec<Span> = gauge(ctx, if narrow { 0 } else { 10 }, level(ctx, 0.8, 0.95));
+        let gap = if narrow { "" } else { " " };
+        c.push(format!("{gap}{}/{} {:.0}%", count(x.tokens), count(x.n_ctx), ctx * 100.0).into());
         if !x.busy {
-            return Row::new(vec![Line::from(x.id.to_string()), "idle".fg(DIM).into(), "".into(), "".into(), "".into(), "".into(), Line::from(c)]);
+            return row(vec![Line::from(x.id.to_string()), "idle".fg(DIM).into(), "".into(), "".into(), "".into(), "".into(), Line::from(c)]);
         }
         let el = r.map(|r| (now - r.start).max(0.0));
         let prompt = x.decoded == 0;
@@ -1723,43 +1887,37 @@ fn draw_slots(f: &mut Frame, a: Rect, s: &ServerView, name: Option<&str>, now: f
                 }
                 g
             }
+            None if prompt && x.processed == 0 => vec!["starting".fg(DIM)],
             None if prompt => vec![format!("{} read", count(x.processed)).into()],
             None => {
                 let mut v = vec![format!("{} written", count(x.decoded)).into()];
                 if x.remain > 0 {
-                    v.push(format!(", {} left at most", count(x.remain as u64)).fg(DIM));
+                    v.push(format!(", {} left{}", count(x.remain as u64), if narrow { "" } else { " at most" }).fg(DIM));
                 }
                 v
             }
         };
         let tps = if prompt { x.prompt_tps.filter(|&t| t > 0.0).or(r.and_then(|r| r.live_prompt_tps)) } else { x.gen_tps.or(r.and_then(|r| r.live_gen_tps)) };
-        Row::new(vec![
+        row(vec![
             Line::from(x.id.to_string()),
             if prompt { "prompt".fg(PROMPT).bold() } else { "writing".fg(GEN).bold() }.into(),
             Line::from(x.task.to_string()),
-            Line::from(doing),
+            fitted(doing, room),
             Line::from(tps.map_or("–".into(), speed)).bold(),
             Line::from(el.map_or("–".into(), dur)),
             Line::from(c),
         ])
     });
-    let w = [
-        Constraint::Length(4),
-        Constraint::Length(8),
-        Constraint::Length(8),
-        Constraint::Fill(3),
-        Constraint::Length(7),
-        Constraint::Length(8),
-        Constraint::Fill(3),
-    ];
-    let head = Row::new(["slot", "state", "task", "progress", "t/s", "time", "context"]).fg(DIM);
+    let head = row(["slot", "state", "task", "progress", "t/s", "time", "context"].map(Line::from).to_vec()).fg(DIM);
     f.render_widget(Table::new(rows, w).header(head).block(b), a);
 }
 
 // ---------------------------------------------------------------- requests
 
 fn request_table<'a>(reqs: impl Iterator<Item = &'a Req>, width: u16) -> Table<'a> {
-    let wide = width >= 110;
+    let wide = width >= 123;
+    // what goes first if there is no room for all: the number of the task, the wait, the cache
+    let (task, wait, cached) = (width >= 95, width >= 85, width >= 76);
     let rows = reqs.map(move |r| {
         let (st, c) = match r {
             r if r.end.is_none() => ("running", GEN),
@@ -1771,14 +1929,21 @@ fn request_table<'a>(reqs: impl Iterator<Item = &'a Req>, width: u16) -> Table<'
         let opt = |o: Option<String>| o.unwrap_or("–".into());
         let mut v: Vec<Span> = vec![
             clock(r.start).into(),
-            r.task.to_string().into(),
             opt((r.prompt_tok > 0).then(|| count(r.prompt_tok))).into(),
             opt(r.cached.map(count)).fg(DIM),
             opt(r.prompt_tps().map(speed)).fg(PROMPT),
-            opt((r.prompt_ms > 0.0).then(|| dur(r.prompt_ms / 1000.0))).into(),
-            count(r.gen_tok).into(),
+            opt((r.gen_tok > 0 || r.end.is_some()).then(|| count(r.gen_tok))).into(),
             opt(r.gen_tps().map(speed)).fg(GEN).bold(),
         ];
+        if !cached {
+            v.remove(2);
+        }
+        if wait {
+            v.insert(4, opt((r.prompt_ms > 0.0).then(|| dur(r.prompt_ms / 1000.0))).into());
+        }
+        if task {
+            v.insert(1, r.task.to_string().into());
+        }
         if wide {
             v.push(opt(r.thinking.map(count)).into());
             v.push(opt(r.acceptance().map(|a| format!("{:.0}%", a * 100.0))).into());
@@ -1788,8 +1953,20 @@ fn request_table<'a>(reqs: impl Iterator<Item = &'a Req>, width: u16) -> Table<'
         v.push(st.fg(c));
         Row::new(v)
     });
-    let mut head = vec!["start", "task", "prompt", "cached", "t/s", "wait", "written", "t/s"];
-    let mut w = vec![8, 8, 7, 7, 7, 7, 7, 7];
+    let mut head = vec!["start", "prompt", "cached", "t/s", "written", "t/s"];
+    let mut w = vec![8, 7, 7, 7, 7, 7];
+    if !cached {
+        head.remove(2);
+        w.remove(2);
+    }
+    if wait {
+        head.insert(4, "wait");
+        w.insert(4, 7);
+    }
+    if task {
+        head.insert(1, "task");
+        w.insert(1, if wide { 8 } else { 7 });
+    }
     if wide {
         head.extend(["thinking", "drafts", "context"]);
         w.extend([8, 7, 7]);
@@ -1812,7 +1989,7 @@ fn draw_recent(f: &mut Frame, a: Rect, s: &ServerView) {
     if a.height < 3 {
         return;
     }
-    let b = panel(vec!["Last requests".bold(), format!("  {}", totals_line(&s.totals)).fg(DIM)]);
+    let b = panel(vec!["Last requests".bold(), format!("  {}", totals_line(&s.totals)).fg(DIM)], a.width);
     if s.done.is_empty() {
         return f.render_widget(no_requests(s).block(b), a);
     }
@@ -1829,13 +2006,16 @@ fn totals_line(t: &Totals) -> String {
 
 fn draw_requests(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
     let s = &app.view.servers[i];
-    let [top, body] = Layout::vertical([Constraint::Length(6), Constraint::Min(0)]).areas(a);
+    // the waiting times have a line of their own if there is no room behind the others
+    let own_line = a.width < 110;
+    let [top, body] = Layout::vertical([Constraint::Length(6 + own_line as u16), Constraint::Min(0)]).areas(a);
     let t = &s.totals;
     let avg = |tok: u64, ms: f64| if ms > 0.0 { speed(tok as f64 * 1000.0 / ms) } else { "–".into() };
     let pct = |a: u64, b: u64| if b > 0 { format!("{:.0}%", a as f64 * 100.0 / b as f64) } else { "–".into() };
     let mut waits: Vec<f64> = s.done.iter().filter(|r| r.prompt_ms > 0.0).map(|r| r.prompt_ms / 1000.0).collect();
     waits.sort_by(f64::total_cmp);
     let q = |p: f64| waits.get(((waits.len() as f64 - 1.0) * p).round() as usize).map_or("–".into(), |&w| dur(w));
+    let wait = format!("wait: median {}, slowest 5% over {}", q(0.5), q(0.95));
     let mut lines = vec![
         row("total", vec![format!("{} requests", t.requests).bold(), format!(", {} cancelled", t.cancelled).into()]),
         row(
@@ -1844,7 +2024,7 @@ fn draw_requests(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
                 format!("{} t/s", avg(t.prompt_tok, t.prompt_ms)).fg(PROMPT).bold(),
                 format!("  {} tokens read, {} from the cache ({})", count(t.prompt_tok), count(t.cached_tok), pct(t.cached_tok, t.cached_tok + t.prompt_tok))
                     .into(),
-                format!("  wait: median {}, slowest 5% over {}", q(0.5), q(0.95)).into(),
+                if own_line { "".into() } else { format!("  {wait}").into() },
             ],
         ),
         row(
@@ -1873,14 +2053,17 @@ fn draw_requests(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
     } else {
         lines.push(row("", vec!["counted from the part of the log that was read".fg(DIM)]));
     }
-    f.render_widget(Paragraph::new(lines).block(panel("Totals".bold())), top);
+    if own_line {
+        lines.insert(2, row("", vec![wait.into()]));
+    }
+    f.render_widget(Paragraph::new(lines).block(panel("Totals".bold(), top.width)), top);
 
     let n = s.active.len() + s.done.len();
     let vis = body.height.saturating_sub(3) as usize;
     app.page = vis;
     app.scroll[1] = app.scroll[1].min(n.saturating_sub(vis));
     let from = app.scroll[1];
-    let b = panel(vec!["Requests".bold(), position(from, vis, n)]);
+    let b = panel(vec!["Requests".bold(), position(from, vis, n)], body.width);
     if n == 0 {
         return f.render_widget(no_requests(s).block(b), body);
     }
@@ -1939,8 +2122,10 @@ fn draw_log(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
             };
             Line::from(vec![format!(" {:<8} ", l.at.map_or(String::new(), clock)).fg(DIM), Span::raw(l.text.chars().skip(x).collect::<String>()).fg(c)])
         })
+        // what goes on behind the border, as in the Live tab
+        .map(|l| cut_line(l, room + 10, "›".fg(WARN)))
         .collect();
-    let mut b = panel(t).title_bottom(Line::from(format!(" {} ", s.log_source)).fg(DIM));
+    let mut b = panel(t, a.width).title_bottom(Line::from(format!(" {} ", s.log_source)).fg(DIM));
     if most > 0 {
         let l = Line::from(format!(" ◀ column {} ▶ ", x + 1)).fg(DIM);
         app.sign = sign_at(a, &l);
@@ -1982,45 +2167,56 @@ fn tips(app: &App, i: usize) -> Vec<Tip> {
 }
 
 /// What to change, and in one line what fits.
-fn draw_tips(f: &mut Frame, a: Rect, tips: &[Tip], hidden: usize) {
+fn tip_lines(tips: &[Tip], w: usize) -> Vec<Line<'static>> {
     let mut l: Vec<Line> = vec![];
     for t in tips.iter().filter(|t| t.level != Level::Good) {
         let c = if t.level == Level::Bad { BAD } else { WARN };
-        l.push(Line::from(vec![if t.level == Level::Bad { " ▲ " } else { " ➜ " }.fg(c).bold(), t.text.clone().bold(), format!("  {}", t.why).fg(DIM)]));
+        let mut v = vec![if t.level == Level::Bad { " ▲ " } else { " ➜ " }.fg(c).bold(), t.text.clone().bold()];
+        if t.text.width() + t.why.width() + 6 > w {
+            // the reason goes on the next line
+            l.push(fitted(v, w));
+            l.push(fitted(format!("   {}", t.why).fg(DIM), w));
+        } else {
+            v.push(format!("  {}", t.why).fg(DIM));
+            l.push(v.into());
+        }
     }
     for t in tips.iter().filter(|t| t.level == Level::Good) {
-        l.push(Line::from(vec![" ✔ ".fg(OK).bold(), format!("{:<8}", t.text).into(), format!(" {}", t.why).fg(DIM)]));
+        l.push(fitted(vec![" ✔ ".fg(OK).bold(), format!("{:<8}", t.text).into(), format!(" {}", t.why).fg(DIM)], w));
     }
     if l.is_empty() {
         l.push(" Not enough requests yet to say something about the settings".fg(DIM).into());
     }
+    l
+}
+
+fn draw_tips(f: &mut Frame, a: Rect, l: Vec<Line>, hidden: usize) {
     let mut t = vec!["Advice".bold(), "  from what was measured here".fg(DIM)];
     if hidden > 0 {
         t.push(format!("  {hidden} more in a larger window").fg(WARN));
     }
-    f.render_widget(Paragraph::new(l).block(panel(t)), a);
+    f.render_widget(Paragraph::new(l).block(panel(t, a.width)), a);
 }
 
 fn draw_config(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
-    let t = tips(app, i);
-    let want = t.len().max(1) as u16 + 2;
+    let t = tip_lines(&tips(app, i), a.width.saturating_sub(2) as usize);
+    let want = t.len() as u16 + 2;
     let h = if a.height >= 12 { want.min(a.height / 2) } else { 0 };
     let [top, a] = Layout::vertical([Constraint::Length(h), Constraint::Min(0)]).areas(a);
     if h > 0 {
-        draw_tips(f, top, &t, (want - h) as usize);
+        draw_tips(f, top, t, (want - h) as usize);
     }
     let s = &app.view.servers[i];
     let head = |t: &str| Line::from(format!(" {t}").bold());
     let two = a.width >= 120 && !s.info.args.is_empty();
-    let room = (if two { a.width / 2 } else { a.width } as usize).saturating_sub(33).max(10);
+    let room = (if two { a.width / 2 } else { a.width } as usize).saturating_sub(35).max(10);
     // long values go on over several lines
     let kv = |k: &str, v: String| -> Vec<Line<'static>> {
-        let v: Vec<char> = v.chars().collect();
-        let mut parts: Vec<String> = v.chunks(room).map(|c| c.iter().collect()).collect();
-        if parts.is_empty() {
-            parts.push(String::new());
+        if v.is_empty() {
+            return vec![Line::from(vec![format!("  {k:<28} ").fg(DIM), if k.starts_with('-') { "(set)" } else { "(empty)" }.fg(DIM)])];
         }
-        parts.into_iter().enumerate().map(|(i, p)| Line::from(vec![format!("  {:<28} ", if i == 0 { k } else { "" }).fg(DIM), p.into()])).collect()
+        let name = |i: usize| format!("  {:<28} ", if i == 0 { k } else { "" }).fg(DIM);
+        in_parts(&v, room).into_iter().enumerate().map(|(i, p)| Line::from(vec![name(i), p.into()])).collect()
     };
     let mut left = vec![];
     if let Some(p) = s.info.args.first() {
@@ -2064,7 +2260,7 @@ fn draw_config(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
     let draw = |f: &mut Frame, r: Rect, t: &str, l: Vec<Line<'static>>, from: usize| {
         let from = from.min(l.len().saturating_sub(vis));
         let title = vec![t.to_string().bold(), position(from, vis, l.len())];
-        f.render_widget(Paragraph::new(l.into_iter().skip(from).take(vis).collect::<Vec<_>>()).block(panel(title)), r);
+        f.render_widget(Paragraph::new(l.into_iter().skip(from).take(vis).collect::<Vec<_>>()).block(panel(title, r.width)), r);
     };
     let rows = if two { left.len().max(right.len()) } else { left.len() + 1 + right.len() };
     if two {
@@ -2079,6 +2275,21 @@ fn draw_config(f: &mut Frame, a: Rect, app: &mut App, i: usize) {
         draw(f, a, "Config", left, app.scroll[3]);
     }
     app.bar = draw_bar(f, a, 0, app.scroll[3], vis, rows);
+}
+
+/// A long value over several lines: a path breaks behind a `/`, a name behind another sign.
+fn in_parts(v: &str, room: usize) -> Vec<String> {
+    let v: Vec<char> = v.chars().collect();
+    let (mut out, mut at) = (vec![], 0);
+    while v.len() - at > room {
+        let part = &v[at..at + room];
+        let behind = |signs: &[char], least: usize| part.iter().rposition(|c| signs.contains(c)).map(|i| i + 1).filter(|&i| i >= least);
+        let n = behind(&[' ', '/'], room / 3).or_else(|| behind(&['-', '_', ',', '.', ';', '='], room / 2)).unwrap_or(room);
+        out.push(part[..n].iter().collect());
+        at += n;
+    }
+    out.push(v[at..].iter().collect());
+    out
 }
 
 fn secret_flag(k: &str) -> bool {
@@ -2116,6 +2327,7 @@ fn show(v: &Value) -> String {
         // 0.949999988 is a 32-bit 0.95
         Value::Number(n) if n.is_f64() => (n.as_f64().unwrap() as f32).to_string(),
         Value::Array(a) => a.iter().map(show).collect::<Vec<_>>().join(", "),
+        Value::Object(o) => o.iter().map(|(k, v)| format!("{k} {}", show(v))).collect::<Vec<_>>().join(", "),
         _ => v.to_string(),
     };
     crate::logs::sanitize(&t)
@@ -2153,7 +2365,7 @@ fn alerts(v: &View, s: &ServerView) -> Vec<(Color, String)> {
         a.push((WARN, "the last request was truncated: it did not fit the context".into()));
     }
     if let Some(d) = s.metrics.as_ref().and_then(|m| m.get("requests_deferred")).filter(|&&d| d > 0.0) {
-        a.push((WARN, format!("{d:.0} requests wait for a free slot")));
+        a.push((WARN, if *d < 1.5 { "1 request waits for a free slot".into() } else { format!("{d:.0} requests wait for a free slot") }));
     }
     if let Some(p) = s.proc.as_ref().filter(|p| p.swap > 256 << 20) {
         a.push((WARN, format!("{} of the server is in swap", bytes(p.swap))));
@@ -2376,8 +2588,7 @@ mod tests {
         let see = |a: &mut App| {
             a.view.talks = talks.iter().filter(|t| a.sides[0].tree.covers(&a.sides[0].pick, &t.who)).cloned().collect();
             a.all_talks = 3;
-            let v = a.view.talks.clone();
-            a.feed.advance(&v, None, Instant::now());
+            a.advance(HashMap::new());
             let t = to_text(a, 150, 40);
             let n: Vec<u32> = (11..14).filter(|n| t.contains(&format!("answer number {n}"))).collect();
             (n, t)
@@ -2439,7 +2650,7 @@ mod tests {
         let mut a = full_app();
         press(&mut a, "8");
         let t = to_text(&mut a, 170, 40);
-        for x in ["where the time went", " see ", "omp/1", "Timeline", "request 1", "1000 from the cache", "answer"] {
+        for x in ["where the time went", " see ", "oh-my-pi", "Timeline", "request 1", "1000 from the cache", "answer"] {
             assert!(t.contains(x), "{x} is missing:\n{t}");
         }
         press(&mut a, "j");
@@ -2508,6 +2719,78 @@ mod tests {
     }
 
     #[test]
+    fn what_does_not_fit_says_so() {
+        let l = || Line::from(vec!["abc".bold(), "def".fg(DIM)]);
+        let of = |w| fitted(l(), w).to_string();
+        assert_eq!([6, 5, 4, 3, 1, 0].map(of), ["abcdef", "abcd…", "abc…", "ab…", "…", ""]);
+        assert_eq!(fitted("日本語", 5).to_string(), "日本…");
+        assert_eq!(in_parts("/home/me/models/a-long-name.gguf", 20), ["/home/me/models/", "a-long-name.gguf"]);
+        assert_eq!(in_parts("a-name-without-a-folder", 12), ["a-name-", "without-a-", "folder"]);
+        assert_eq!(in_parts("", 9), [""]);
+        assert_eq!(show(&serde_json::json!({"audio": false, "vision": true})), "audio false, vision true");
+    }
+
+    /// The headings of the tables are whole at every width, or not there.
+    #[test]
+    fn columns_are_whole_or_gone() {
+        let known = "start task prompt cached t/s wait written thinking drafts context total result slot state progress time requests read write model \
+            last used server program tools took where the went compared with before";
+        let (mut two, _shared) = two_servers();
+        for w in 70..170 {
+            for tab in [0, 1, PAST, RUNS] {
+                for a in [&mut full_app(), &mut two] {
+                    a.tab = tab;
+                    let t = to_text(a, w, 50);
+                    for l in t.lines().filter(|l| ["│start ", "│slot ", "│model "].iter().any(|h| l.contains(h))) {
+                        let l = l.rsplit_once("││").map_or(l, |x| x.1);
+                        let bad = l.trim_matches(['│', '█', ' ']).split_whitespace().find(|x| !known.split_whitespace().any(|k| k == *x));
+                        assert_eq!(bad, None, "{w} columns, tab {tab}:\n{t}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_chosen_row_has_one_colour() {
+        let mut a = full_app();
+        for tab in [CONTEXT, PAST] {
+            a.tab = tab;
+            let mut t = Terminal::new(ratatui::backend::TestBackend::new(150, 40)).unwrap();
+            t.draw(|f| draw(f, &mut a)).unwrap();
+            let b = t.backend().buffer();
+            let turned = |y: u16| (37..150).filter(|&x| b[(x, y)].modifier.contains(Modifier::REVERSED)).map(|x| b[(x, y)].fg).collect::<Vec<_>>();
+            let rows: Vec<Vec<Color>> = (4..39).map(turned).filter(|r| r.len() > 20).collect();
+            assert!(rows.len() == 1 && rows[0].iter().all(|c| *c == Color::Reset), "{tab}: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn a_small_window_shows_every_kind() {
+        let mut a = full_app();
+        press(&mut a, "6");
+        to_text(&mut a, 80, 24);
+        press(&mut a, "j");
+        let t = to_text(&mut a, 80, 24);
+        for x in ["tool descriptions", "system prompt", "1 picture ", "nothing to compare"] {
+            assert!(t.contains(x), "{x} is missing:\n{t}");
+        }
+    }
+
+    #[test]
+    fn the_help_scrolls() {
+        let mut a = full_app();
+        press(&mut a, "?");
+        assert!(!to_text(&mut a, 80, 24).contains("It only watches"));
+        for _ in 0..40 {
+            press(&mut a, "j");
+        }
+        assert!(to_text(&mut a, 80, 24).contains("It only watches"));
+        press(&mut a, "x");
+        assert!(a.help.is_none());
+    }
+
+    #[test]
     fn every_tab_at_every_size() {
         for tab in 0..TABS.len() {
             for w in [1, 5, 20, 60, 99, 100, 119, 120, 200] {
@@ -2516,7 +2799,7 @@ mod tests {
                     a.tab = tab;
                     a.scroll = [usize::MAX / 2; 8];
                     to_text(&mut a, w, h);
-                    a.help = true;
+                    a.help = Some(usize::MAX / 2);
                     a.view.servers.clear();
                     to_text(&mut a, w, h);
                 }
@@ -2635,7 +2918,7 @@ mod tests {
         press(&mut a, "l");
         assert_eq!(a.selected.as_deref(), Some("k2"));
         press(&mut a, "h");
-        assert_eq!((a.selected.as_deref(), a.help), (Some("k"), false));
+        assert_eq!((a.selected.as_deref(), a.help), (Some("k"), None));
     }
 
     /// Two servers, each with a request of the same session.
@@ -2696,6 +2979,50 @@ mod tests {
         shared.lock().unwrap().servers.remove(1);
         a.update(&shared);
         assert!(!a.whole() && a.names().is_empty() && a.selected.as_deref() == Some("k0"));
+    }
+
+    #[test]
+    fn windows_of_the_live_tab() {
+        let (mut a, _shared) = two_servers();
+        let title = |a: &mut App, s: &str| {
+            let t = to_text(a, 190, 40);
+            let (y, l) = t.lines().enumerate().find(|l| l.1.contains(s)).unwrap_or_else(|| panic!("{s} in\n{t}"));
+            (l[..l.find(s).unwrap()].chars().count() as u16, y as u16)
+        };
+        let (left, right) = ((60, 10), (160, 10));
+        let t = to_text(&mut a, 190, 40);
+        assert!(t.contains("next window") && t.contains("enlarge") && !t.contains("Outline") && a.feed.is_split(), "{t}");
+        // the wheel and a click choose the window under them, and the keys go there
+        let shown = |a: &App| a.feed.talk(a.talks()).map(|t| t.id);
+        let down = MouseEventKind::Down(MouseButton::Left);
+        mouse(&mut a, down, right.0, right.1);
+        let b = shown(&a);
+        mouse(&mut a, MouseEventKind::ScrollUp, left.0, left.1);
+        assert!(b.is_some() && shown(&a).is_some() && shown(&a) != b);
+        press(&mut a, ".");
+        assert_eq!(shown(&a), b);
+        // to the tree at the left of them, and back
+        press(&mut a, "^wh^wh");
+        assert!(a.in_tree && shown(&a) != b);
+        press(&mut a, "^wl^wl");
+        assert!(!a.in_tree && shown(&a) == b);
+        // all the room, by key and by mouse
+        press(&mut a, "\n");
+        let t = to_text(&mut a, 190, 40);
+        assert!(a.feed.is_big() && t.contains("all windows") && t.contains("Outline") && t.contains("1 without a window"), "{t}");
+        press(&mut a, "\x1b");
+        assert!(!a.feed.is_big());
+        let (x, y) = title(&mut a, "● finished");
+        mouse(&mut a, down, x, y);
+        assert!(a.feed.is_big());
+        let (x, y) = title(&mut a, "without a window");
+        mouse(&mut a, down, x, y + 1);
+        to_text(&mut a, 190, 40);
+        assert!(a.feed.is_big() && shown(&a) == b);
+        // one text for all
+        press(&mut a, "v");
+        let t = to_text(&mut a, 190, 40);
+        assert!(!a.feed.is_split() && t.contains("answer 0") && t.contains("answer 1") && t.contains("v windows"), "{t}");
     }
 
     #[test]
@@ -2782,9 +3109,9 @@ mod tests {
         assert_eq!(a.selected.as_deref(), Some("k"));
         let (x, y) = find(&mut a, "help");
         mouse(&mut a, DOWN, x, y);
-        assert!(a.help);
+        assert!(a.help.is_some());
         mouse(&mut a, DOWN, 0, 0);
-        assert!(!a.help);
+        assert!(a.help.is_none());
         // the log: wheel, scroll bar, sideways
         a.tab = 2;
         for i in 0..200 {

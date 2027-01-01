@@ -214,11 +214,12 @@ impl Tap {
     }
 
     fn end(&mut self, id: u64, state: End, now: f64) {
-        if let Some(t) = self.talks.iter_mut().find(|t| t.id == id && t.state == End::Running) {
-            let t = Arc::make_mut(t);
+        if let Some(a) = self.talks.iter_mut().find(|t| t.id == id && t.state == End::Running) {
+            let t = Arc::make_mut(a);
             t.flush();
             t.state = state;
             t.end = Some(now);
+            crate::textlog::give(a);
         }
         let mut size: usize = self.talks.iter().map(|t| t.size()).sum();
         let mut done = self.talks.iter().filter(|t| t.end.is_some()).count();
@@ -238,6 +239,7 @@ impl Tap {
 
     fn begin(&mut self, head: &Head, body: Option<&Value>, streams: bool, now: f64) -> u64 {
         let seen = body.is_some();
+        crate::textlog::works(now);
         let prompt = body.map(prompt_of).unwrap_or_default();
         let keys: Vec<u64> = prompt.iter().map(key_of).collect();
         let (who, task) = self.sender(head, body.unwrap_or(&Value::Null), &prompt, &keys, now);
@@ -406,6 +408,7 @@ impl Tap {
             return;
         }
         let Some(t) = self.talks.iter_mut().find(|t| t.id == id).map(Arc::make_mut) else { return };
+        crate::textlog::works(now);
         for (k, s) in parts.into_iter().filter(|p| !p.1.is_empty()) {
             t.first.get_or_insert(now);
             t.write(k, &clean(&s));
@@ -417,7 +420,7 @@ impl Tap {
     }
 }
 
-fn key_of(m: &(String, String)) -> u64 {
+pub fn key_of(m: &(String, String)) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     m.hash(&mut h);
     h.finish()
@@ -854,7 +857,7 @@ fn prompt_of(v: &Value) -> Vec<(String, String)> {
     out
 }
 
-fn text_of(v: &Value) -> String {
+pub fn text_of(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Array(a) => {

@@ -244,7 +244,13 @@ fn split_prefix(s: &str) -> (Option<f64>, char, &str) {
     if b.len() > 1 && b"IWED".contains(&b[0]) && b[1] == b' ' {
         return (stamp, b[0] as char, rest[2..].trim_end());
     }
-    (stamp, ' ', rest.trim_end())
+    // some lines say it themselves
+    let level = match rest.split(':').next() {
+        Some("WARNING" | "warning") => 'W',
+        Some("ERROR" | "error") => 'E',
+        _ => ' ',
+    };
+    (stamp, level, rest.trim_end())
 }
 
 /// "slot print_timing: id  0 | task 3807 | message" -> (0, 3807, "message")
@@ -290,6 +296,12 @@ pub mod tests {
         let mut l = LogState::new(Some(1000.0));
         s.lines().for_each(|x| l.feed(x, 5.0));
         l
+    }
+
+    #[test]
+    fn lines_without_a_level_can_say_it() {
+        let level = |s| split_prefix(s).1;
+        assert_eq!((level("WARNING: odd"), level("ERROR: bad"), level("the WARNING: x"), level("I WARNING: x")), ('W', 'E', ' ', 'I'));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 use crate::command::Run;
 use crate::edits::Files;
-use crate::format::{Code, Formatter, Mode, Room, code_blocks};
+use crate::format::{Code, Formatter, Gap, Mode, Room, code_blocks};
 use crate::pics;
 use crate::sharp::Spot;
 use crate::tap::{End, Kind, Msg, Note, Talk};
@@ -128,6 +128,10 @@ pub struct Feed {
     /// long lines of code are wrapped, so nothing goes on at the side
     pub wrap: bool,
     no_outline: bool,
+    /// in front of each row stands which rule made it
+    pub why: bool,
+    /// room for that
+    gutter: u16,
     /// the parts on the screen and before, from the last drawing
     marks: Vec<Mark>,
     /// from the last drawing, for the mouse
@@ -136,15 +140,19 @@ pub struct Feed {
     /// where the text is
     area: Rect,
     /// requests whose model goes round in circles, and how
-    pub loops: HashMap<u64, String>,
+    pub loops: Arc<HashMap<u64, String>>,
     /// the sign for the columns, on the border at the bottom
     pub sign: Rect,
     /// the part of the tree that is shown, if it is not all
     pub only: Option<String>,
     /// names of the servers by place, if there are several
-    pub names: HashMap<String, String>,
+    pub names: Arc<HashMap<String, String>>,
     /// the commands that each request has led to
-    pub runs: HashMap<u64, Vec<Run>>,
+    pub runs: Arc<HashMap<u64, Vec<Run>>>,
+    /// what it is about, if it has the text of one session only
+    pub label: Option<String>,
+    /// one of several windows
+    pub small: bool,
     now: f64,
 }
 
@@ -201,6 +209,7 @@ fn name(t: &Talk, out: bool, i: usize) -> (&str, Color) {
             "system" | "developer" | "tools" => DIM,
             "tool" | "tool call" => WARN,
             "assistant" => GEN,
+            "thinking" => Color::Blue,
             _ => PROMPT,
         };
         (role, c)
@@ -376,6 +385,10 @@ impl Feed {
                 self.side = 0;
                 self.forget();
             }
+            KeyCode::Char('x') => {
+                self.why = !self.why;
+                self.forget();
+            }
             KeyCode::Char('o') => {
                 self.no_outline = !self.no_outline;
                 self.forget();
@@ -383,6 +396,29 @@ impl Feed {
             _ => return false,
         }
         true
+    }
+
+    /// An empty one that shows its text in the same way.
+    pub fn another(&self) -> Self {
+        Feed { raw: self.raw, wrap: self.wrap, no_outline: self.no_outline, why: self.why, ..Default::default() }
+    }
+
+    /// Takes over how another one shows its text.
+    pub fn like(&mut self, o: &Feed) {
+        if (self.raw, self.wrap, self.no_outline, self.why) != (o.raw, o.wrap, o.no_outline, o.why) {
+            (self.raw, self.wrap, self.no_outline, self.why, self.side) = (o.raw, o.wrap, o.no_outline, o.why, 0);
+            self.forget();
+        }
+    }
+
+    /// The text flows in from its first word on, instead of being there at once.
+    pub fn begin(&mut self, now: Instant) {
+        self.last = Some(now);
+    }
+
+    /// The user looks back.
+    pub fn is_held(&self) -> bool {
+        self.held.is_some()
     }
 
     fn forget(&mut self) {
@@ -583,6 +619,7 @@ impl Feed {
                 e.files.0 = files_before(t);
             }
             let before = std::mem::take(&mut e.files.0);
+            let paths = paths(t);
             let mut v = vec![Row { at: 0, what: What::Blank }, Row { at: 0, what: What::Head }];
             if e.reread.is_some() {
                 v.push(Row { at: 0, what: What::Reread });
@@ -595,7 +632,7 @@ impl Feed {
                 1,
                 false,
                 prompt(t).iter().enumerate().map(|(i, p)| (look(false, i), p.1.as_str())),
-                &|i| before.get(&i).cloned(),
+                &|i| (before.get(&i).cloned(), paths.get(&i).cloned()),
                 room,
                 false,
             );
@@ -622,7 +659,7 @@ impl Feed {
                 p,
                 true,
                 t.out.iter().enumerate().map(|(i, o)| (look(true, i), o.1.as_str())),
-                &|_| known.clone(),
+                &|_| (known.clone(), None),
                 room,
                 growing,
             );
@@ -649,10 +686,11 @@ impl Feed {
         self.bar = None;
         (self.sign, self.area) = (Rect::ZERO, Rect::ZERO);
         let v = self.sort(talks);
-        let outline = !self.no_outline && !v.is_empty() && a.width >= TEXT + OUTLINE;
+        let outline = !self.no_outline && !self.small && !v.is_empty() && a.width >= TEXT + OUTLINE;
         let [a, side] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(if outline { OUTLINE } else { 0 })]).areas(a);
         // inside the border, and a space on each side
-        let size = (a.width.saturating_sub(4) as usize, a.height.saturating_sub(2) as usize);
+        self.gutter = if self.why { (a.width.saturating_sub(4) / 3).min(28) } else { 0 };
+        let size = (a.width.saturating_sub(4 + self.gutter) as usize, a.height.saturating_sub(2) as usize);
         if size.0 != self.size.0 {
             // the matches are on other rows now
             self.hit = None;
@@ -663,32 +701,28 @@ impl Feed {
         let Some(last) = v.last() else {
             self.starts.clear();
             self.marks.clear();
-            return f.render_widget(Paragraph::new(explain(note)).wrap(Wrap { trim: false }).block(panel("Live".bold())), a);
+            return f.render_widget(
+                Paragraph::new(explain(note)).wrap(Wrap { trim: false }).block(panel("Live".bold(), a.width).padding(Padding::horizontal(1))),
+                a,
+            );
         };
-        // several answers at once: one window each, unless the user looks back
-        let writing: Vec<&Arc<Talk>> = v.iter().filter(|t| is_writing(t)).collect();
-        let n = writing.len().min((a.height / 6) as usize);
-        if n > 1 && self.held.is_none() {
-            // the places in the whole text, for the outline
-            self.text(f, Rect { height: 0, ..a }, &v, Some((last.id, usize::MAX)));
-            let areas = Layout::vertical(vec![Constraint::Fill(1); n]).split(a);
-            for (t, a) in writing.iter().zip(areas.iter()) {
-                let b = panel(self.title(t, &v, 0, note, now));
-                self.text(f, b.inner(*a), &[(*t).clone()], None);
-                f.render_widget(b, *a);
-            }
-            self.outline(f, side, &v, now);
-            // `Up` from here starts in the whole text
-            (self.cursor, self.top) = (Some((last.id, units(last).0 + units(last).1)), self.follow);
-            return;
-        }
-        let focus = writing.last().copied().unwrap_or(last);
-        let b = panel(self.title(focus, &v, talks.len() - v.len(), note, now));
-        let rows = self.text(f, b.inner(a), &v, self.cursor.or(Some((last.id, usize::MAX))));
-        self.area = b.inner(a);
+        let writing = v.iter().rfind(|t| is_writing(t));
+        let focus = writing.unwrap_or(last);
+        let title = Line::from(self.title(focus, &v, talks.len() - v.len(), note, now, a.width));
+        // the server goes to the border below if there was no room for it
+        let on = self.names.get(&focus.who.place).map(|n| format!(" on {n} ")).filter(|n| !title.to_string().contains(n.trim_end()));
+        let b = panel(title, a.width);
+        let inner = b.inner(a);
+        let inner = Rect { x: inner.x + self.gutter.min(inner.width), width: inner.width.saturating_sub(self.gutter), ..inner };
+        let rows = self.text(f, inner, &v, self.cursor.unwrap_or((last.id, usize::MAX)));
+        self.area = inner;
         let side_line = self.side_line();
         self.sign = sign_at(a, &side_line);
-        let b = b.title_bottom(self.place_line(&v, rows, a.width)).title_bottom(side_line.right_aligned());
+        let mut place = self.place_line(&v, rows, a.width);
+        if let Some(on) = on.filter(|n| place.width() + n.width() + side_line.width() + 4 <= a.width as usize) {
+            place.push_span(format!("─{on}").fg(DIM));
+        }
+        let b = b.title_bottom(place).title_bottom(side_line.right_aligned());
         f.render_widget(b, a);
         self.draw_bar(f, a, &v, rows);
         self.outline(f, side, &v, now);
@@ -716,6 +750,13 @@ impl Feed {
         if rows > self.size.1 && w > 70 {
             let to = (self.top + self.size.1).min(rows);
             l.push(format!("  row {to} of {rows}, {}%", to * 100 / rows).fg(DIM));
+        }
+        if !self.small && w > 90 {
+            match crate::textlog::state() {
+                Some(None) => l.push("  ● text log".fg(DIM)),
+                Some(Some(e)) => l.push(format!("  text log: {}", shorten(&e, 40)).fg(WARN)),
+                None => {}
+            }
         }
         l.push(" ".into());
         l.into()
@@ -776,7 +817,7 @@ impl Feed {
         if a.width < 10 || a.height < 3 {
             return;
         }
-        let b = panel(vec!["Outline".bold(), "  o hides it".fg(DIM)]);
+        let b = panel(vec!["Outline".bold(), "  o hides it".fg(DIM)], a.width);
         let area = b.inner(a);
         f.render_widget(b, a);
         let (w, h) = (area.width as usize, area.height as usize);
@@ -787,7 +828,7 @@ impl Feed {
             let long = |s: f64| if s >= 0.05 { dur(s) } else { String::new() };
             let (left, c, right) = match m.part {
                 None => {
-                    let who = if t.from.is_empty() { "request" } else { &t.from };
+                    let who = if program(&t.who, &t.from).is_empty() { "request" } else { program(&t.who, &t.from) };
                     (format!("● {} {who}", &clock(t.start)), state_colour(t), long(t.end.unwrap_or(now) - t.start))
                 }
                 Some((out, p)) => {
@@ -797,7 +838,7 @@ impl Feed {
                 }
             };
             let room = w.saturating_sub(right.width() + 1);
-            let left = shorten(&left, room);
+            let left = fit(&left, room);
             let gap = " ".repeat(w.saturating_sub(left.width() + right.width()));
             let l = if i == cur {
                 Line::from(format!("{left}{gap}{right}")).fg(Color::Black).bg(c)
@@ -810,13 +851,14 @@ impl Feed {
         }
     }
 
-    fn title(&self, t: &Talk, v: &[Arc<Talk>], waiting: usize, note: &Note, now: f64) -> Vec<Span<'static>> {
+    fn title(&self, t: &Talk, v: &[Arc<Talk>], waiting: usize, note: &Note, now: f64, width: u16) -> Vec<Span<'static>> {
         let part = self.part.filter(|_| t.first.is_none());
         let (st, c) = match (&t.state, t.out.last()) {
             (End::Done, _) => ("finished", OK),
             (End::Cut, _) => ("stopped early", WARN),
             (End::Error(_), _) => ("error", BAD),
             (_, None) if part.is_some() => ("reading", PROMPT),
+            (_, None) if self.label.is_some() => ("waiting", PROMPT),
             (_, None) => (if t.streams { "waiting for the first word" } else { "working, the answer comes in one piece" }, PROMPT),
             (_, Some((Kind::Thinking, _))) => ("thinking", Color::Blue),
             (_, Some((Kind::Answer | Kind::Turn(_), _))) => ("writing", GEN),
@@ -827,10 +869,18 @@ impl Feed {
             s.push(format!(" about {:.0}%", p * 100.0).fg(c));
         }
         s.push(format!("  {}", dur(t.end.unwrap_or(now) - t.start)).into());
+        // what can be left out if there is no room, the first of it with the lowest number
+        let mut least: Vec<(u8, usize)> = vec![];
+        let label = self.label.as_ref().map(|l| {
+            s.push("".into());
+            (s.len() - 1, l)
+        });
         if !t.from.is_empty() {
-            s.push(format!("  for {}", t.from).fg(DIM));
+            least.push((2, s.len()));
+            s.push(format!("  {}{}", if self.label.is_some() { "" } else { "for " }, program(&t.who, &t.from)).fg(DIM));
         }
         if let Some(n) = self.names.get(&t.who.place) {
+            least.push((3, s.len()));
             s.push(format!("  on {n}").fg(DIM));
         }
         if let Some(o) = &self.only {
@@ -855,29 +905,53 @@ impl Feed {
         }
         if self.held.is_some() {
             s.push("  looking back, End follows".fg(WARN));
+        } else if v.len() > 1 && self.small {
+            least.push((0, s.len()));
+            s.push(format!("  {} requests", v.len()).fg(DIM));
         } else if v.len() > 1 {
-            s.push(format!("  {} requests, ↑ to look back", v.len()).fg(DIM));
+            least.push((1, s.len()));
+            s.push(format!("  {} requests", v.len()).fg(DIM));
+            least.push((0, s.len()));
+            s.push(", ↑ to look back".fg(DIM));
         }
         if !matches!(note, Note::On | Note::Starting) {
             s.push("  not listening now".fg(WARN));
+        }
+        // the corners of the panel, and a space beside each
+        let room = width.saturating_sub(4) as usize;
+        let used = |s: &[Span]| s.iter().map(|s| s.width()).sum::<usize>();
+        // the name of a session can be shortened, but not to nothing
+        let named = |most: usize| label.map_or(0, |(_, l)| l.width().min(most) + 2);
+        least.sort();
+        for (n, i) in least {
+            // the server is worth more than the end of the name
+            if used(&s) + named(if n == 3 { 12 } else { 40 }) > room {
+                s[i] = "".into();
+            }
+        }
+        if let Some((i, l)) = label {
+            let room = room.saturating_sub(used(&s) + 2);
+            if room >= 6 {
+                s[i] = format!("  {}", fit(l, room)).fg(Color::Reset).bold();
+            }
         }
         s
     }
 
     /// Draws the talks as one text, up to the cursor. Returns the number of its rows.
-    fn text(&mut self, f: &mut Frame, a: Rect, v: &[Arc<Talk>], cursor: Option<(u64, usize)>) -> usize {
-        let (w, h) = (self.size.0, a.height as usize);
-        if w == 0 || self.size.1 == 0 {
+    fn text(&mut self, f: &mut Frame, a: Rect, v: &[Arc<Talk>], cursor: (u64, usize)) -> usize {
+        let (w, h) = self.size;
+        if w == 0 || h == 0 {
             self.marks.clear();
             return 0;
         }
-        let end = cursor.and_then(|c| v.iter().position(|t| t.id == c.0)).unwrap_or(v.len() - 1);
+        let end = v.iter().position(|t| t.id == cursor.0).unwrap_or(v.len() - 1);
         // rows of each talk that are shown, and the units up to which they are
         let mut shown = vec![];
         let mut marks = vec![];
         let (mut n, mut starts) = (0usize, vec![]);
         for (i, t) in v[..=end].iter().enumerate() {
-            let upto = cursor.filter(|_| i == end).map_or(usize::MAX, |c| c.1.max(1));
+            let upto = if i == end { cursor.1.max(1) } else { usize::MAX };
             let e = self.rows_of(t, w);
             let k: [usize; 2] = [0, 1].map(|o| e.rows[o].partition_point(|r| r.at < upto));
             // an empty row comes first
@@ -891,17 +965,9 @@ impl Feed {
             shown.push((n, k, upto));
             n += k;
         }
-        let follow = n.saturating_sub(if cursor.is_some() { self.size.1 } else { h });
-        let mut top = follow;
-        if cursor.is_some() {
-            if let Some((id, row)) = self.held {
-                top = starts.iter().find(|s| s.0 == id).map_or(0, |s| s.1 + row).min(follow);
-            }
-            (self.top, self.follow, self.starts, self.marks) = (top, follow, starts, marks);
-        }
-        if h == 0 {
-            return n;
-        }
+        let follow = n.saturating_sub(h);
+        let top = self.held.map_or(follow, |(id, row)| starts.iter().find(|s| s.0 == id).map_or(0, |s| s.1 + row).min(follow));
+        (self.top, self.follow, self.starts, self.marks) = (top, follow, starts, marks);
         // how far the lines on the screen go on at the side
         let mut most = 0;
         for (t, (start, k, _)) in v.iter().zip(&shown) {
@@ -920,6 +986,7 @@ impl Feed {
         let x = self.side.min(most);
         let mut lines = vec![];
         let mut strips = vec![];
+        let mut whys: Vec<(String, bool)> = vec![];
         for (t, (start, k, upto)) in v.iter().zip(shown) {
             let from = top.saturating_sub(start).min(k);
             let to = (top + h).saturating_sub(start).min(k);
@@ -937,6 +1004,21 @@ impl Feed {
                 {
                     strips.push((a.y + lines.len() as u16, p.clone()));
                 }
+                if self.gutter > 0 {
+                    whys.push(match r.what {
+                        What::Text(out, i, n) => {
+                            let (mode, f) = &e.parts[out as usize][i];
+                            let (row, s) = (&f.rows[n], if out { &t.out[i].1 } else { &prompt(t)[i].1 });
+                            match row.gap(s, *mode) {
+                                // the language is in the words already
+                                Some(Gap::Lang) => (row.why.words(), true),
+                                Some(g) => (format!("{} · {}", g.words(), row.why.what), true),
+                                None => (row.why.words(), false),
+                            }
+                        }
+                        _ => Default::default(),
+                    });
+                }
                 let l = line(t, e, r, upto, w, x);
                 if l.width() > w {
                     f.buffer_mut()[(a.right() - 1, a.y + lines.len() as u16)].set_symbol("›").set_fg(WARN);
@@ -945,6 +1027,16 @@ impl Feed {
             }
         }
         f.render_widget(Paragraph::new(lines), Rect::new(a.x + 1, a.y, w as u16, a.height));
+        let mut last = "";
+        for (i, (s, bad)) in whys.iter().enumerate() {
+            // once for all rows that have the same
+            if s != last {
+                let room = self.gutter.saturating_sub(1);
+                let l = shorten(s, room as usize).fg(if *bad { WARN } else { DIM });
+                f.render_widget(Paragraph::new(Line::from(l)), Rect::new(a.x - self.gutter, a.y + i as u16, room, 1));
+            }
+            last = s;
+        }
         if !self.search.is_empty() {
             mark(f.buffer_mut(), Rect::new(a.x + 1, a.y, w as u16, a.height), &self.search);
         }
@@ -977,7 +1069,18 @@ pub fn sign_at(panel: Rect, l: &Line) -> Rect {
     Rect::new(panel.right().saturating_sub(1 + w), panel.bottom().saturating_sub(1), w, 1)
 }
 
-fn shorten(s: &str, w: usize) -> String {
+/// The program that sent a request.
+pub fn program<'a>(who: &'a crate::who::Who, from: &'a str) -> &'a str {
+    if ["", "began earlier"].contains(&who.harness.as_str()) { from } else { &who.harness }
+}
+
+/// As much as there is room for, with a sign if something is missing.
+fn fit(s: &str, w: usize) -> String {
+    if s.width() > w { shorten(s, w.saturating_sub(1)) + "…" } else { s.to_string() }
+}
+
+/// The first `w` columns.
+pub fn shorten(s: &str, w: usize) -> String {
     let mut n = 0;
     s.chars()
         .take_while(|c| {
@@ -1014,7 +1117,7 @@ fn add_rows<'a>(
     mut at: usize,
     out: bool,
     parts: impl Iterator<Item = (Mode, &'a str)>,
-    files: &dyn Fn(usize) -> Option<Arc<Files>>,
+    files: &dyn Fn(usize) -> (Option<Arc<Files>>, Option<String>),
     room: Room,
     growing: bool,
 ) -> usize {
@@ -1024,7 +1127,9 @@ fn add_rows<'a>(
         if done.get(i).is_none_or(|d| d.0 != mode) {
             done.truncate(i);
             let mut f = Formatter::new(mode, room);
-            f.files = files(i).filter(|_| mode == Mode::Call).unwrap_or_default();
+            let (known, path) = files(i);
+            f.files = known.filter(|_| mode == Mode::Call).unwrap_or_default();
+            f.path = path;
             done.push((mode, f));
         }
         if s.is_empty() {
@@ -1056,6 +1161,31 @@ fn files_before(t: &Talk) -> HashMap<usize, Arc<Files>> {
     out
 }
 
+/// The files that the answers of tools in the prompt are about, if the calls name them.
+fn paths(t: &Talk) -> HashMap<usize, String> {
+    let known = t.known.0.min(t.all.len());
+    // the calls may be older than what is new in this prompt
+    let from = t.all[..known].iter().rposition(|m| !["tool", "tool call"].contains(&m.0.as_str())).map_or(0, |n| n + 1);
+    let (mut open, mut out) = (std::collections::VecDeque::new(), HashMap::new());
+    let old = t.all[from..known].iter().map(|m| (None, m));
+    for (i, m) in old.chain(prompt(t).iter().enumerate().map(|(i, m)| (Some(i), m))) {
+        match m.0.as_str() {
+            "tool call" => open.push_back(&m.1),
+            "tool" => {
+                let path = open.pop_front().and_then(|c| {
+                    let v: serde_json::Value = serde_json::from_str(&c[c.find('{')?..]).ok()?;
+                    ["path", "file_path", "filePath", "filepath", "target_file", "file"].iter().find_map(|k| v[*k].as_str()).map(String::from)
+                });
+                if let (Some(i), Some(p)) = (i, path) {
+                    out.insert(i, p);
+                }
+            }
+            _ => open.clear(),
+        }
+    }
+    out
+}
+
 /// A row as it looks when the text is shown up to `upto`.
 fn line(t: &Talk, e: &Rows, r: &Row, upto: usize, w: usize, x: usize) -> Line<'static> {
     let style = |k: Kind| if k == Kind::Thinking { Style::new().fg(Color::Gray).italic() } else { Style::new() };
@@ -1064,12 +1194,18 @@ fn line(t: &Talk, e: &Rows, r: &Row, upto: usize, w: usize, x: usize) -> Line<'s
         What::Head => {
             let mut s = format!("━━ {} ", clock(t.start));
             if !t.from.is_empty() {
-                s.push_str(&format!("{} ", t.from));
+                s.push_str(&format!("{} ", program(&t.who, &t.from)));
             }
             if t.prompt.is_none() {
                 s.push_str("(the request was not seen) ");
             } else if t.known.0 > 0 {
-                s.push_str(&format!("({} earlier messages, {} characters, not repeated) ", t.known.0, count(t.known.1 as u64)));
+                let (n, c, many) = (t.known.0, count(t.known.1 as u64), if t.known.0 == 1 { "" } else { "s" });
+                let words = [
+                    format!("({n} earlier message{many}, {c} characters, not repeated) "),
+                    format!("({n} earlier message{many} not repeated) "),
+                    format!("(+{n}) "),
+                ];
+                s.push_str(words.iter().find(|x| s.width() + x.width() <= w).unwrap_or(&words[2]));
             }
             let n = w.saturating_sub(s.width());
             Line::from(s + &"━".repeat(n)).fg(DIM)
@@ -1077,21 +1213,30 @@ fn line(t: &Talk, e: &Rows, r: &Row, upto: usize, w: usize, x: usize) -> Line<'s
         What::Reread => e.reread.clone().unwrap_or_default().fg(WARN).into(),
         What::Title(out, i) => {
             let (n, c) = name(t, out, i);
-            let mut note = String::new();
+            let mut notes = vec![];
             if let Some(h) = e.heads[out as usize].iter().find(|h| h.part == i) {
                 let many = |n: usize, s: &str| format!("{} {s}{}", count(n as u64), if n == 1 { "" } else { "s" });
-                note = format!("  {}, {}", many(h.words, "word"), many(h.lines, "line"));
+                notes.extend([format!("  {}", many(h.words, "word")), format!(", {}", many(h.lines, "line"))]);
             }
             if let Some(s) = time_of(t, out, i).filter(|s| *s >= 0.05) {
-                note.push_str(&format!(", {}", dur(s)));
+                notes.push(format!(", {}", dur(s)));
             }
-            if let (true, 0, Some(first), true) = (out, i, t.first, t.streams) {
-                note.push_str(&format!(", began after {}", dur(first - t.start)));
+            if let (true, 0, Some(first), true) = (out, i, t.first.filter(|f| f - t.start >= 0.05), t.streams) {
+                notes.push(format!(", began after {}", dur(first - t.start)));
             }
+            // the last ones matter least
+            while !notes.is_empty() && 3 + n.width() + notes.iter().map(|n| n.width()).sum::<usize>() > w {
+                notes.pop();
+            }
+            let note = notes.concat();
             Line::from(vec!["── ".fg(DIM), n.to_string().fg(c).bold(), note.fg(DIM)])
         }
         What::Text(out, i, n) => {
-            let (s, st) = if out { (&t.out[i].1, style(t.out[i].0)) } else { (&prompt(t)[i].1, Style::new()) };
+            let (s, st) = if out {
+                (&t.out[i].1, style(t.out[i].0))
+            } else {
+                (&prompt(t)[i].1, style(if prompt(t)[i].0 == "thinking" { Kind::Thinking } else { Kind::Answer }))
+            };
             let f = &e.parts[out as usize][i].1.rows[n];
             f.line(s, f.at.saturating_add(upto - r.at), st, x)
         }
@@ -1119,7 +1264,6 @@ fn command_box(r: &Run, w: usize, h: usize, now: f64) -> Vec<Line<'static>> {
         (_, Some(false)) => format!("failed after {time}"),
         _ => format!("ended after {time}"),
     };
-    let fit = |s: &str, w: usize| if s.width() > w { shorten(s, w.saturating_sub(1)) + "…" } else { s.to_string() };
     if !r.open {
         let first = fit(r.command.lines().next().unwrap_or(""), w.saturating_sub(state.width() + 6).max(12));
         let mut v = vec!["".into(), Line::from(vec![format!("{sign} ").fg(c), "$ ".fg(DIM), first.bold(), format!("  {state}").fg(c)])];
@@ -1156,8 +1300,10 @@ fn command_box(r: &Run, w: usize, h: usize, now: f64) -> Vec<Line<'static>> {
     }
     let command: Vec<&str> = r.command.lines().collect();
     for (i, l) in command.iter().take(4).enumerate() {
-        let cut = if i == 3 && command.len() > 4 { format!("{l} … {} more lines", command.len() - 4) } else { l.to_string() };
-        v.push(row(vec![if i == 0 { "$ " } else { "  " }.fg(DIM), fit(&cut.replace('\t', "    "), inner.saturating_sub(2)).bold()]));
+        let more = command.len().saturating_sub(4);
+        let more = if i < 3 || more == 0 { String::new() } else { format!(" … {more} more line{}", if more == 1 { "" } else { "s" }) };
+        let l = fit(&l.replace('\t', "    "), inner.saturating_sub(2 + more.width()).max(4));
+        v.push(row(vec![if i == 0 { "$ " } else { "  " }.fg(DIM), l.bold(), more.fg(DIM)]));
     }
     v.push(edge("├", vec![" output ".fg(c)], "┤"));
     let most = (h / 2).clamp(4, 14);
@@ -1176,11 +1322,11 @@ fn command_box(r: &Run, w: usize, h: usize, now: f64) -> Vec<Line<'static>> {
 
 /// What is missing for a tab that shows the traffic.
 pub fn explain_to(f: &mut Frame, a: Rect, title: &'static str, n: &Note) {
-    f.render_widget(Paragraph::new(explain(n)).wrap(Wrap { trim: false }).block(panel(title.bold())), a);
+    f.render_widget(Paragraph::new(explain(n)).wrap(Wrap { trim: false }).block(panel(title.bold(), a.width).padding(Padding::horizontal(1))), a);
 }
 
 fn explain(n: &Note) -> Vec<Line<'static>> {
-    let l = |t: &str| Line::from(format!(" {t}"));
+    let l = |t: &str| Line::from(t.to_string());
     match n {
         Note::On | Note::Starting => vec![
             l(if *n == Note::On { "Waiting for the next request." } else { "Starting…" }).fg(DIM),
@@ -1255,6 +1401,32 @@ mod tests {
     }
 
     #[test]
+    fn words_that_do_not_fit() {
+        let f = Feed { names: [("".to_string(), "This machine".to_string())].into_iter().collect::<HashMap<_, _>>().into(), ..Feed::default() };
+        let t = talk(1, vec![(Kind::Answer, "a".into())], vec![("user", "q".into())], End::Running);
+        let v = vec![t.clone(); 12];
+        let title = |w| f.title(&t, &v, 1, &Note::On, t.start + 2.0, w).iter().map(|s| s.content.as_ref()).collect::<String>();
+        assert!(title(150).ends_with("for oh-my-pi  on This machine  +1 waiting  12 requests, ↑ to look back"), "{}", title(150));
+        assert!(title(80).ends_with("+1 waiting  12 requests"), "{}", title(80));
+        assert!(title(40).ends_with("+1 waiting"), "{}", title(40));
+        for w in 40..150 {
+            assert!(title(w).width() <= w as usize - 4, "{w}: {}", title(w));
+        }
+    }
+
+    #[test]
+    fn path_of_an_answer() {
+        let call = |p: &str| ("tool call", format!("read {{\"path\": \"{p}\"}}"));
+        let t = talk(
+            1,
+            vec![],
+            vec![call("a.md"), call("b.rs"), ("tool", "1: x".into()), ("tool", "1: y".into()), ("user", "q".into()), ("tool", "z".into())],
+            End::Done,
+        );
+        assert_eq!(paths(&t), [(2, "a.md".to_string()), (3, "b.rs".to_string())].into());
+    }
+
+    #[test]
     fn a_long_block_flows_in_and_stays() {
         let mut s = Screen::new(vec![talk(1, vec![(Kind::Answer, "start\n".into())], vec![("user", "q".into())], End::Running)]);
         s.say(0, &lines("line", 300));
@@ -1291,12 +1463,12 @@ mod tests {
         let mut s = Screen::new(vec![talk(1, vec![(Kind::Tool, call)], vec![("user", "go".into())], End::Done)]);
         s.after(1.0);
         let mut r = Run { command: "make all".into(), harness: "Codex".into(), start: 90.0, ..Default::default() };
-        s.feed.runs.insert(1, vec![r.clone()]);
+        Arc::make_mut(&mut s.feed.runs).insert(1, vec![r.clone()]);
         let t = s.after(0.1);
         assert!(t.contains("$ make all  asked for") && t.contains("comes with the next request"), "{t}");
         (r.seen, r.open, r.before) = (true, true, 2);
         r.lines = (0..40).map(|i| format!("part {i}.")).collect();
-        s.feed.runs.insert(1, vec![r.clone()]);
+        Arc::make_mut(&mut s.feed.runs).insert(1, vec![r.clone()]);
         let t = s.after(0.1);
         assert!(t.contains("part 39.") && !t.contains("part 3.") && t.contains("earlier lines") && t.contains("running"), "{t}");
         // looking back holds still while it goes on
@@ -1304,7 +1476,7 @@ mod tests {
         let t = s.after(0.1);
         r.lines.push("part 40.".into());
         (r.end, r.ok) = (Some(95.0), Some(false));
-        s.feed.runs.insert(1, vec![r]);
+        Arc::make_mut(&mut s.feed.runs).insert(1, vec![r]);
         let cut = |t: &str| t.lines().take(5).map(str::to_string).collect::<Vec<_>>();
         assert_eq!(cut(&s.after(0.1)), cut(&t));
         s.go(Move::Bottom);
@@ -1357,7 +1529,7 @@ mod tests {
             End::Running,
         )]);
         let t = s.after(0.0);
-        assert!(t.contains("● writing") && t.contains("line199.") && t.contains("for omp/1") && !t.contains("question"), "{t}");
+        assert!(t.contains("● writing") && t.contains("line199.") && t.contains("for oh-my-pi") && !t.contains("question"), "{t}");
         s.go(Move::Page(-1));
         s.go(Move::Line(-1));
         // without the scroll bar, which gets shorter
@@ -1384,9 +1556,6 @@ mod tests {
             Screen::new(vec![talk(1, vec![(Kind::Answer, "aaa".into())], vec![], End::Running), talk(2, vec![], vec![("user", "later".into())], End::Running)]);
         let t = s.after(1.0);
         assert!(t.contains("+1 waiting") && !t.contains("later"), "{t}");
-        s.talks[1] = talk(2, vec![(Kind::Answer, "bbb".into())], vec![("user", "later".into())], End::Running);
-        let t = s.after(0.0);
-        assert!(t.matches("● writing").count() == 2 && t.contains("aaa") && t.contains("bbb"), "{t}");
     }
 
     #[test]
@@ -1467,6 +1636,25 @@ mod tests {
         s.go(Move::Top);
         let t = s.after(0.0);
         assert!(s.feed.spots.is_empty() && t.contains("[image]"), "{t}");
+    }
+
+    #[test]
+    fn x_tells_which_rule_made_a_row() {
+        let ans = "Some words.\n```\nfn main() {\n    let x = 1;\n}\n```\nSome words first, as a text.\nlet x = 5;\nAnd more words after that.\n".to_string();
+        let mut s = Screen::new(vec![talk(1, vec![(Kind::Answer, ans)], vec![("user", "q".into())], End::Done)]);
+        let without = s.after(0.0);
+        assert!(s.feed.key(KeyCode::Char('x')));
+        let t = s.after(0.0);
+        for x in ["│code · rust, guessed", "│text ", "looks like code"] {
+            assert!(t.contains(x), "{x}\n{t}");
+        }
+        for size in [(20, 5), (3, 3), (8, 4), (200, 9)] {
+            s.size = size;
+            s.after(0.0);
+        }
+        s.size = (70, 20);
+        s.feed.key(KeyCode::Char('x'));
+        assert_eq!(s.after(0.0), without);
     }
 
     #[test]
@@ -1628,7 +1816,7 @@ mod tests {
         });
         t.usage = Some(crate::tap::Usage { cached: 4, read: 15_000, ..Default::default() });
         let mut s = Screen::new(vec![Arc::new(t)]);
-        s.feed.loops.insert(1, "x".into());
+        Arc::make_mut(&mut s.feed.loops).insert(1, "x".into());
         let d = s.after(0.2);
         assert!(d.contains("↻ 15.0k of 15.0k tokens read again: the system prompt changed"), "{d}");
         assert!(d.contains("goes round in circles"), "{d}");

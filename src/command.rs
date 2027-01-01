@@ -199,6 +199,14 @@ fn is_it(args: &[String], bare_command: &str) -> bool {
     bare(&args.concat()) == bare_command
 }
 
+/// Can it be a part of the command? OpenCode may start a shell of its own for it, or the program
+/// takes the place of the shell.
+fn may_be(args: &[String], bare_command: &str) -> bool {
+    let program = args.first().map_or("", |a| a.rsplit('/').next().unwrap_or(a));
+    let start: String = bare_command.chars().take(30).collect();
+    args.len() > 1 && (!program.is_empty() && bare_command.contains(&bare(program)) || args.last().is_some_and(|a| bare(a).contains(&start)))
+}
+
 pub fn folder() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty())?).join("llamatop"))
 }
@@ -292,12 +300,18 @@ impl Finder {
         self.seen = old;
         // the one that was there first is the outer one
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let all: Vec<String> = self.entries.iter().filter(|e| e.run.end.is_none()).map(|e| bare(&e.call.command)).collect();
         for e in self.entries.iter_mut().filter(|e| e.run.end.is_none() && !e.run.seen) {
             let c = bare(&e.call.command);
             let f = found.iter().find(|(start, pid, parent, ticks, args)| {
                 *start > e.call.from - 1.0
                     && !taken.contains(&(*pid, *ticks))
-                    && (is_it(args, &c) || (e.run.harness == "OpenCode" && args.len() > 1 && name_of(*parent).starts_with("opencode-pty")))
+                    && (is_it(args, &c)
+                        // several at once: one that is surely another command is not this one
+                        || e.run.harness == "OpenCode"
+                            && may_be(args, &c)
+                            && !all.iter().any(|o| *o != c && is_it(args, o))
+                            && name_of(*parent).starts_with("opencode-pty"))
                     // Claude Code has the session in the name of the file
                     && fs::read_link(format!("/proc/{pid}/fd/1")).map_or(true, |p| {
                         let p = p.to_string_lossy();
@@ -525,6 +539,8 @@ mod tests {
         assert!(is_it(&a(&["/usr/bin/zsh", "-c", "source /x.sh && eval 'echo '\"'\"'it is'\"'\"' \"$x\"' < /dev/null && pwd"]), &c));
         assert!(is_it(&a(&["bash", "-lc", "echo 'it is' \"$x\""]), &c) && is_it(&a(&["ls", "-l", "/tmp"]), &bare("ls -l /tmp")));
         assert!(!is_it(&a(&["bash", "-c", "ls; echo 'it is' \"$x\""]), &c) && !is_it(&a(&["ls", "-l", "/tmp/a"]), &bare("ls -l /tmp")));
+        let c = bare("ls -la /x; for f in /x/*; do cat $f; done");
+        assert!(may_be(&a(&["/usr/bin/ls", "-la", "/x"]), &c) && !may_be(&a(&["ssh", "-n", "host", "ls /y"]), &c) && !may_be(&a(&["ls"]), &c));
     }
 
     #[test]

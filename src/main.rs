@@ -13,6 +13,7 @@ mod context;
 mod edits;
 mod far;
 mod format;
+mod gaps;
 mod gpu;
 mod guess;
 mod history;
@@ -31,8 +32,10 @@ mod starts;
 mod system;
 mod tap;
 mod template;
+mod textlog;
 mod tree;
 mod ui;
+mod wall;
 mod watch;
 mod who;
 
@@ -53,6 +56,8 @@ const HELP: &str = "\
 llamatop - terminal dashboard for llama-server
 
 Usage: llamatop [OPTIONS] [URL...]
+       llamatop log [on|off|pack|delete]   keep the text that goes through the servers (off at first)
+       llamatop gaps [PATH...]             look for mistakes in how texts are shown
 
 Finds the llama-server processes of this machine by itself, also ones that start later, and those on
 other machines that an SSH tunnel leads to (ssh -L).
@@ -269,7 +274,19 @@ fn meet(shared: &Mutex<Shared>, far: &Arc<Far>, api_key: Option<&str>, interval:
 }
 
 fn main() -> io::Result<()> {
-    let o = match parse_opts(std::env::args().skip(1)) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let r = match args.first().map(String::as_str) {
+        Some("log") => Some(textlog::command(&args[1..])),
+        Some("gaps") => Some(gaps::command(&args[1..])),
+        _ => None,
+    };
+    if let Some(r) = r {
+        return r.map_err(|e| {
+            eprintln!("llamatop: {e}");
+            std::process::exit(2)
+        });
+    }
+    let o = match parse_opts(args.into_iter()) {
         Ok(Some(o)) => o,
         Ok(None) => return Ok(()),
         Err(e) => {
@@ -296,6 +313,7 @@ fn main() -> io::Result<()> {
     }
     if !o.no_live && o.snapshot.is_none() {
         thread::spawn(command::announce);
+        textlog::begin();
     }
     let mut app = ui::App::new(o.tab, o.interval, (!o.no_notify).then_some(o.notify_after));
     app.mouse = !o.no_mouse;

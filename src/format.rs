@@ -24,6 +24,8 @@ const LONG_LINE: usize = 20_000;
 const REACH: usize = 2000;
 /// a longer tool call is shown as it is
 const LONG_CALL: usize = 300_000;
+/// JSON up to this length fits on one line
+const SHORT_JSON: usize = 76;
 /// a line of code up to this width is not wrapped, but can be scrolled sideways
 const WIDE: usize = 500;
 
@@ -35,6 +37,8 @@ pub enum Mode {
     Markdown,
     /// "name {json}"
     Call,
+    /// JSON without line breaks: its fields, one below the other
+    Json,
     Code(&'static str),
 }
 
@@ -43,9 +47,9 @@ impl Mode {
     pub fn of(role: &str, text: &str) -> Mode {
         let t = text.trim_start();
         match role {
-            "tools" => Mode::Code("json"),
+            "tools" => Mode::Json,
             "tool call" => Mode::Call,
-            "tool" if t.starts_with("diff --git") || t.starts_with("--- ") && t.contains("\n@@") => Mode::Code("diff"),
+            "tool" if t.len() > SHORT_JSON && ["{\"", "[{", "[\""].iter().any(|s| t.starts_with(s)) && !t.trim_end().contains('\n') => Mode::Json,
             "tool" if t.starts_with("{\"") || t.starts_with("[{") || t.starts_with("{\n") => Mode::Code("json"),
             "tool" | "before" | "after" => Mode::Plain,
             _ => Mode::Markdown,
@@ -70,6 +74,94 @@ pub struct Row {
     pub pic: Option<Strip>,
     /// It moves sideways, behind this many pieces that stay.
     pub slides: Option<usize>,
+    pub why: Why,
+}
+
+/// Which rule made a row, for the `x` key and `llamatop gaps`.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Why {
+    /// empty: the usual for this kind of text
+    pub what: &'static str,
+    pub name: Name,
+}
+
+/// A language, and how it was found.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Name {
+    pub lang: &'static str,
+    pub by: By,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum By {
+    #[default]
+    Nothing,
+    /// the text or the field says so
+    Said,
+    Path,
+    Looks,
+}
+
+impl Name {
+    fn of(path: Option<Named>, looks: impl FnOnce() -> Option<Named>) -> (Option<Named>, Name) {
+        let by = if path.is_some() { By::Path } else { By::Looks };
+        let n = path.or_else(looks);
+        (n, n.map_or(Name::default(), |n| Name { lang: n.1, by }))
+    }
+    fn said(l: Option<&'static Lang>) -> Name {
+        l.map_or(Name::default(), |l| Name { lang: l.name(), by: By::Said })
+    }
+}
+
+impl Why {
+    fn code(what: &'static str, name: Name) -> Why {
+        Why { what, name }
+    }
+
+    /// "code · rust, guessed"
+    pub fn words(&self) -> String {
+        let how = match self.name.by {
+            _ if self.name.lang == "?" => return format!("{} · language?", self.what),
+            By::Nothing => return self.what.to_string(),
+            By::Said => "",
+            By::Path => ", by file",
+            By::Looks => ", guessed",
+        };
+        format!("{} · {}{how}", self.what, self.name.lang)
+    }
+}
+
+/// What may have gone wrong with a row.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub enum Gap {
+    /// looks like code and is shown as text
+    Code,
+    /// words that are shown as code
+    Words,
+    /// nobody knows this language
+    Lang,
+    /// marks of a chat template in the text
+    Marks,
+    /// marks of Markdown or of formulas that were left in the text
+    Styles,
+    /// the arguments of a call cannot be read
+    Call,
+    /// too long to be formatted
+    Long,
+}
+
+impl Gap {
+    pub fn words(self) -> &'static str {
+        match self {
+            Gap::Code => "looks like code",
+            Gap::Words => "looks like words",
+            Gap::Lang => "language?",
+            Gap::Marks => "template marks",
+            Gap::Styles => "marks left",
+            Gap::Call => "broken call",
+            Gap::Long => "too long",
+        }
+    }
 }
 
 /// One row of a picture that takes `cols` x `rows` on the screen.
@@ -151,6 +243,82 @@ impl Piece {
     }
 }
 
+impl Row {
+    /// The row as plain text.
+    pub fn plain(&self, text: &str) -> String {
+        self.pieces.iter().map(|p| p.text(text)).collect()
+    }
+
+    /// What is suspicious about this row of `text`.
+    pub fn gap(&self, text: &str, mode: Mode) -> Option<Gap> {
+        let what = self.why.what;
+        match what {
+            "too long" => return Some(Gap::Long),
+            "call, not JSON" => return Some(Gap::Call),
+            "picture" | "raw" => return None,
+            _ => {}
+        }
+        if self.why.name.lang == "?" {
+            return Some(Gap::Lang);
+        }
+        // in a call the text has escapes, so only the row itself says something
+        let (own, src);
+        let line = if matches!(mode, Mode::Call | Mode::Json) {
+            own = self.pieces.iter().filter(|p| !p.text(text).ends_with("│ ")).map(|p| p.text(text)).collect::<String>();
+            own.as_str()
+        } else {
+            let at = code::floor(text, self.at);
+            let a = text[..at].rfind('\n').map_or(0, |n| n + 1);
+            src = &text[a..text[at..].find('\n').map_or(text.len(), |n| at + n)];
+            src
+        };
+        let looks = || guess::line(&line[guess::number(line).0..]);
+        let is_code = |l: &str| {
+            let t = l[guess::number(l).0..].trim();
+            // a note of a program in brackets, or only signs
+            let note = t.starts_with('[') && t.ends_with(']') || !t.contains(char::is_alphabetic);
+            // <word>: a mark around a part of the text
+            let note = note || what == "text" && t.starts_with('<') && t.ends_with('>') && !t.contains([' ', '=']);
+            !note && !t.starts_with("```") && matches!(guess::line(t), Looks::Code | Looks::SureCode)
+        };
+        // what tools print is full of single lines that look like code
+        let more = || {
+            let at = code::floor(text, self.at);
+            let b = text[at..].find('\n').map_or(text.len(), |n| at + n);
+            let a = text[..at].rfind('\n').unwrap_or(0);
+            let next = text[b..].lines().find(|l| !l.trim().is_empty());
+            next.is_some_and(is_code) || text[..a].lines().next_back().is_some_and(is_code)
+        };
+        match what {
+            "text" | "plain" => {
+                // in quotes it is talked about
+                let bare: String = self.pieces.iter().filter(|p| p.st.fg != CODE.fg && p.st.fg != MATH.fg).map(|p| p.text(text)).collect();
+                if bare.char_indices().any(|(i, c)| c == '<' && crate::template::barred_len(&bare[i..]).is_some()) {
+                    Some(Gap::Marks)
+                } else if is_code(line) && (what == "text" || more()) {
+                    Some(Gap::Code)
+                } else if what == "text" && (bare.contains("**") || ["\\frac", "\\text{", "\\begin{", "\\cdot", "$$"].iter().any(|m| bare.contains(m))) {
+                    Some(Gap::Styles)
+                } else {
+                    None
+                }
+            }
+            // words in a comment or in quotes belong there
+            "code, no marks" => {
+                let quiet = self.pieces.last().is_some_and(|p| [Some(Color::DarkGray), Some(Color::Green)].contains(&p.st.fg));
+                // one line in the middle of code can have words only
+                let next = || {
+                    let at = code::floor(text, self.at);
+                    let b = text[at..].find('\n').map_or(text.len(), |n| at + n);
+                    text[b..].lines().find(|l| !l.trim().is_empty()).is_none_or(|l| guess::line(&l[guess::number(l).0..]) == Looks::Prose)
+                };
+                (!quiet && looks() == Looks::Prose && next()).then_some(Gap::Words)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// What is open at the start of a line.
 #[derive(Clone, Default)]
 enum Block {
@@ -161,16 +329,65 @@ enum Block {
         len: usize,
         indent: usize,
         lang: Option<&'static Lang>,
+        name: Name,
         open: Open,
         lines: usize,
     },
     /// code without marks around it
     Loose {
         lang: Option<&'static Lang>,
+        name: Name,
         open: Open,
     },
     /// until this closes it
     Math(String),
+    /// a file with the number of each line before it
+    Listing {
+        file: File,
+        name: Name,
+        open: Open,
+        /// in Markdown: the mark that ends the block of code, and its language
+        fence: Option<(char, usize, Option<&'static Lang>)>,
+        /// only some lines of the file, as a search finds them
+        hits: bool,
+    },
+    /// what a compiler shows of a file: `12 | code`, `   |  ^^^^`
+    Message(Option<&'static Lang>, Name),
+    /// what `diff` and git print, without marks around it
+    Diff {
+        /// lines that are still to come in this part
+        left: (usize, usize),
+        /// of a text, so that its long lines are wrapped
+        words: bool,
+    },
+}
+
+impl Block {
+    fn why(&self, mode: Mode) -> Why {
+        match self {
+            Block::Text => Why::code(
+                match mode {
+                    Mode::Raw => "raw",
+                    Mode::Plain => "plain",
+                    Mode::Call | Mode::Json => "too long",
+                    _ => "text",
+                },
+                Name::default(),
+            ),
+            Block::Fence { name, .. } => Why::code("code", *name),
+            Block::Loose { name, .. } => Why::code("code, no marks", *name),
+            Block::Math(_) => Why::code("formula", Name::default()),
+            Block::Listing { name, hits, .. } => Why::code(if *hits { "search" } else { "file" }, *name),
+            Block::Message(_, name) => Why::code("message", *name),
+            Block::Diff { .. } => Why::code("diff", Name::default()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum File {
+    Markdown,
+    Code(Option<&'static Lang>),
 }
 
 /// A piece of code in a text: its bytes there, and how it reads without marks, line numbers and
@@ -201,6 +418,8 @@ pub struct Formatter {
     pub pictures: bool,
     /// what is known of the files that a call may change
     pub files: Arc<Files>,
+    /// the file that was asked for, if the text is the answer to that
+    pub path: Option<String>,
     pub rows: Vec<Row>,
     /// the text up to here is done: that many rows, and this block goes on
     done: usize,
@@ -210,8 +429,12 @@ pub struct Formatter {
     growing: bool,
     /// the text was cut out of the middle: a block that has no start begins here
     inside: Option<usize>,
+    /// links to pictures stay links
+    no_pictures: bool,
     /// the last ``` in the text
     last_fence: usize,
+    /// the language of the last block, now and where the text is done
+    lang: [Option<Named>; 2],
     /// collects the code, for `code_blocks`
     blocks: Option<Vec<Code>>,
     /// places of the lines that were coloured as code
@@ -227,6 +450,7 @@ impl Formatter {
             w: room.w.max(1),
             pictures: false,
             files: Arc::default(),
+            path: None,
             rows: vec![],
             done: 0,
             kept: 0,
@@ -234,7 +458,9 @@ impl Formatter {
             seen: 0,
             growing: false,
             inside: None,
+            no_pictures: false,
             last_fence: 0,
+            lang: [None; 2],
             blocks: None,
             #[cfg(test)]
             code_at: vec![],
@@ -244,8 +470,13 @@ impl Formatter {
     /// `growing`: more text can follow.
     pub fn update(&mut self, text: &str, growing: bool) {
         // with the end in sight some things look different, so all of it is done once more
-        if text.len() < self.seen || self.mode == Mode::Call || self.growing && !growing {
-            *self = Formatter { blocks: self.blocks.take().map(|_| vec![]), files: self.files.clone(), ..Formatter::new(self.mode, self.room) };
+        if text.len() < self.seen || matches!(self.mode, Mode::Call | Mode::Json) || self.growing && !growing {
+            *self = Formatter {
+                blocks: self.blocks.take().map(|_| vec![]),
+                files: self.files.clone(),
+                path: self.path.take(),
+                ..Formatter::new(self.mode, self.room)
+            };
         }
         if self.seen == 0 && !growing && matches!(self.mode, Mode::Markdown | Mode::Plain) {
             self.inside = starts_inside(text);
@@ -254,8 +485,15 @@ impl Formatter {
         self.last_fence = text.rfind("```").or(text.rfind("~~~")).unwrap_or(0);
         self.seen = text.len();
         self.rows.truncate(self.kept);
+        self.lang[0] = self.lang[1];
         match self.mode {
-            Mode::Call if text.len() <= LONG_CALL => self.rows = call(text, self.room, &self.files, self.blocks.as_mut()),
+            Mode::Call if text.len() <= LONG_CALL => self.rows = named(call(text, self.room, &self.files, self.blocks.as_mut()), "call"),
+            Mode::Json if text.len() <= LONG_CALL => {
+                self.rows = named(values(text, self.room), "fields");
+                if let Some(v) = &mut self.blocks {
+                    v.push(Code { a: 0, b: text.len(), text: text.to_string() });
+                }
+            }
             Mode::Code(l) => self.lines(text, growing, code::find(l)),
             _ => self.lines(text, growing, None),
         }
@@ -264,7 +502,7 @@ impl Formatter {
     fn lines(&mut self, text: &str, growing: bool, lang: Option<&'static Lang>) {
         let mut block = self.block.clone();
         if let (Mode::Code(_), Block::Text) = (self.mode, &block) {
-            block = Block::Fence { mark: '\0', len: 0, indent: 0, lang, open: Open::No, lines: 0 };
+            block = Block::Fence { mark: '\0', len: 0, indent: 0, lang, name: Name::said(lang), open: Open::No, lines: 0 };
         }
         // once something is not final, nothing after it is
         let mut firm = true;
@@ -275,25 +513,32 @@ impl Formatter {
             let mut next = end.map_or(to, |e| e + 1);
             firm &= end.is_some();
             let line = &text[at..to];
+            let first = self.rows.len();
             let marks = matches!(self.mode, Mode::Markdown | Mode::Plain);
             if marks {
                 firm &= self.turn(text, at, to, &mut block);
             }
+            let mut why = block.why(self.mode);
             if let Some(key) = line.strip_prefix(MARK) {
                 if self.mode == Mode::Raw {
-                    self.rows.push(Row { at, pieces: vec![Piece::own(at, to, "[image]", Style::new())], pic: None, slides: None });
+                    self.rows.push(Row { at, pieces: vec![Piece::own(at, to, "[image]", Style::new())], ..Row::default() });
                 } else {
                     self.picture(key, at, to);
                 }
-            } else if matches!(self.mode, Mode::Raw | Mode::Call) {
+            } else if matches!(self.mode, Mode::Raw | Mode::Call | Mode::Json) {
                 self.rows.extend(plain(text, at, to, self.w));
-            } else if self.mode == Mode::Markdown && matches!(block, Block::Text) && line.contains('|') && table_starts(text, at, to, next) != Some(false) {
-                if table_starts(text, at, to, next).is_none() && growing {
+            } else if self.mode == Mode::Markdown
+                && matches!(block, Block::Text)
+                && line.contains('|')
+                && table_starts(text, at, to, next, |_| 0) != Some(false)
+            {
+                if table_starts(text, at, to, next, |_| 0).is_none() && growing {
                     // the line below will tell
                     firm = false;
                     self.rows.extend(text_line(text, at, to, self.w, true));
-                } else if table_starts(text, at, to, next) == Some(true) {
-                    let (rows, after) = table(text, at, self.w);
+                } else if table_starts(text, at, to, next, |_| 0) == Some(true) {
+                    let (rows, after) = table(text, at, self.w, |_| 0);
+                    why = Why::code("table", Name::default());
                     self.rows.extend(rows);
                     next = after;
                     // more rows can follow, and make the columns wider
@@ -301,16 +546,48 @@ impl Formatter {
                 } else {
                     self.rows.extend(text_line(text, at, to, self.w, false));
                 }
+            } else if matches!(block, Block::Listing { file: File::Markdown, fence: None, .. })
+                && line.contains('|')
+                && table_starts(text, at, to, next, listed) == Some(true)
+            {
+                let (rows, after) = table(text, at, self.w, listed);
+                why = Why::code("table", Name::default());
+                self.rows.extend(rows);
+                next = after;
+                firm &= after < text.len();
             } else {
+                let text_before = matches!(block, Block::Text);
                 self.line(text, at, to, &mut block, growing && end.is_none());
+                // the line that begins a block
+                if text_before && !matches!(block, Block::Text) {
+                    why = block.why(self.mode);
+                }
+            }
+            for r in self.rows[first..].iter_mut() {
+                r.why = if r.pic.is_some() { Why::code("picture", Name::default()) } else { why };
             }
             at = next;
             if firm {
                 self.done = at;
                 self.kept = self.rows.len();
                 self.block = block.clone();
+                self.lang[1] = self.lang[0];
             }
         }
+    }
+
+    /// The language of a block, by a path or by its looks. If neither tells, it is that of the file
+    /// or of the block before.
+    fn name_block(&mut self, path: Option<Named>, looks: impl FnOnce() -> Option<Named>) -> (Option<Named>, Name) {
+        let (n, name) = Name::of(path, looks);
+        if n.is_some_and(|n| n.1 == "?") {
+            return match self.path.as_deref().and_then(code::named_path).or(self.lang[0]) {
+                Some(l) => (Some(l), Name { lang: l.1, by: By::Looks }),
+                None => (n, name),
+            };
+        }
+        self.lang[0] = n.or(self.lang[0]);
+        (n, name)
     }
 
     /// Before a line: does code without marks begin or end here? False if what follows can still
@@ -321,14 +598,89 @@ impl Formatter {
         let before = text[..a].strip_suffix('\n').map(|t| t.rsplit('\n').next().unwrap());
         if self.inside == Some(a) {
             let end = fences(&text[a..]).next().map_or(text.len(), |f| a + f.0);
-            let named = before_path(text, a).or_else(|| guess::lang(&text[a..end]));
+            let (named, name) = self.name_block(before_path(text, a), || guess::lang(&text[a..end]));
             self.say_lang("┌─", named, a, a);
             let lang = named.map(|n| n.0);
-            *block = Block::Fence { mark: '`', len: 3, indent: 0, lang, open: lang.map_or(Open::No, |l| l.opening(&text[a..end])), lines: 0 };
+            *block = Block::Fence { mark: '`', len: 3, indent: 0, lang, name, open: lang.map_or(Open::No, |l| l.opening(&text[a..end])), lines: 0 };
             return true;
         }
+        let below = text[b..].strip_prefix('\n').and_then(|t| t.split('\n').next());
         match block {
-            Block::Loose { lang, open } => {
+            Block::Diff { left, .. } => {
+                let inside = *left != (0, 0) && (s.is_empty() || s.starts_with([' ', '+', '-', '\\']));
+                if inside || s.starts_with("\\ ") || diff_at(text, a) || *left == (0, 0) && DIFF_HEADS.iter().any(|h| s.starts_with(h)) {
+                    return true;
+                }
+                *block = Block::Text;
+            }
+            Block::Message(..) => {
+                if message(s).is_some() {
+                    return true;
+                }
+                *block = Block::Text;
+            }
+            Block::Listing { hits: true, open, .. } => {
+                *open = Open::No;
+                if s.trim().is_empty() || hit(s).is_some() || is_left_out(s) && after_gap(text, b) {
+                    return true;
+                }
+                *block = Block::Text;
+            }
+            Block::Listing { .. } => {
+                if numbered(s).is_some() || is_left_out(s) && after_gap(text, b) {
+                    return true;
+                }
+                *block = Block::Text;
+            }
+            _ => {}
+        }
+        if matches!(block, Block::Text | Block::Loose { .. }) && diff_at(text, a) {
+            self.rows.push(Row { at: a, pieces: vec![Piece::own(a, a, "── diff", DIM)], ..Row::default() });
+            *block = Block::Diff { left: (0, 0), words: false };
+            return true;
+        }
+        if matches!(block, Block::Text | Block::Loose { .. })
+            && let Some(p) = place(s)
+            && below.is_some_and(|l| matches!(message(l), Some((_, Shown::Code | Shown::Marks))))
+        {
+            let named = code::named_path(p);
+            *block = Block::Message(named.map(|n| n.0), named.map_or(Name::default(), |n| Name { lang: n.1, by: By::Path }));
+            return true;
+        }
+        if self.mode == Mode::Plain
+            && matches!(block, Block::Text | Block::Loose { .. })
+            && let Some(file) = below.and_then(|l| found_in(s, l, &text[b + 1 + l.len()..]))
+        {
+            let name = match file {
+                File::Code(l) => l.map_or(Name::default(), |l| Name { lang: l.name(), by: By::Path }),
+                File::Markdown => Name { lang: "markdown", by: By::Path },
+            };
+            *block = Block::Listing { file, name, open: Open::No, fence: None, hits: true };
+            return true;
+        }
+        if matches!(block, Block::Text)
+            && let Some((file, name)) = self.listing(text, a, b)
+        {
+            let open = match file {
+                File::Markdown => {
+                    self.rows.push(Row { at: a, pieces: vec![Piece::own(a, a, "── markdown", DIM)], ..Row::default() });
+                    Open::No
+                }
+                File::Code(l) => {
+                    let all = &text[a..a + code::floor(&text[a..], 20_000)];
+                    l.map_or(Open::No, |l| l.opening(&all.lines().map(|l| &l[numbered(l).map_or(0, |n| n.0)..]).collect::<Vec<_>>().join("\n")))
+                }
+            };
+            *block = Block::Listing { file, name, open, fence: None, hits: false };
+            return true;
+        }
+        // a block without the name of a language: some of its lines have to be there to tell
+        if matches!(block, Block::Text) && self.growing && s.trim().len() > 2 && ['`', '~'].iter().any(|c| s.trim().trim_matches(*c).is_empty()) {
+            let body = text[b..].strip_prefix('\n').unwrap_or("");
+            return body.matches('\n').count() > 8 || fences(body).next().is_some();
+        }
+        match block {
+            Block::Loose { lang, open, .. } => {
                 let t = s.trim_start();
                 let looks = guess::line(&s[guess::number(s).0..]);
                 let hash = t.starts_with('#') && t.trim_start_matches('#').starts_with(' ') && looks == Looks::Unclear;
@@ -337,7 +689,7 @@ impl Formatter {
                     && (!lang.is_some_and(|l| l.hash_comments())
                         || blank(before) && blank(text[b..].strip_prefix('\n').map(|t| t.split('\n').next().unwrap())));
                 // words in the middle of code: a text over several lines
-                let within = s.starts_with("    ") && !blank(before);
+                let within = s.starts_with("  ") && !blank(before);
                 if *open == Open::No && (looks == Looks::Prose && !within || heading) {
                     *block = Block::Text;
                 }
@@ -347,26 +699,183 @@ impl Formatter {
             Block::Fence { len, .. } if *len > 0 && !self.growing && self.last_fence < a && blank(before) && guess::line(s) == Looks::Prose => {
                 let rest = || text[a..].lines().filter(|l| !l.trim().is_empty());
                 if rest().take(5).count() < 5 && rest().all(|l| guess::line(l) == Looks::Prose) {
-                    self.rows.push(Row { at: a, pieces: vec![Piece::own(a, a, "└─ (not closed)", DIM)], pic: None, slides: None });
+                    self.rows.push(Row { at: a, pieces: vec![Piece::own(a, a, "└─ (not closed)", DIM)], ..Row::default() });
                     *block = Block::Text;
                 }
                 true
             }
             Block::Text => {
-                let begins = guess::begins(&text[a..]);
+                let begins = guess::begins(&text[a..], self.growing);
                 if begins.unwrap_or(false) || begins.is_none() && !self.growing && guess::line(s) == Looks::SureCode {
                     let rest = &text[a..a + code::floor(&text[a..], 6000)];
                     let path = &s[..guess::number(s).0];
                     let by_path = code::named_path(path.split(':').next().unwrap_or(""));
-                    let named = by_path.or_else(|| before_path(text, a)).or_else(|| guess::lang(rest));
+                    let (named, name) = self.name_block(by_path.or_else(|| before_path(text, a)), || guess::lang(rest));
                     self.say_lang("──", named, a, a);
                     let lang = named.map(|n| n.0);
-                    *block = Block::Loose { lang, open: Open::No };
+                    *block = Block::Loose { lang, name, open: Open::No };
                 }
                 // the language gets clearer with some more lines
-                !self.growing || begins == Some(false) || begins == Some(true) && text[a..].matches('\n').count() > 8
+                !self.growing
+                    || begins == Some(false) && !(s.starts_with("--- ") && below.is_none_or(|l| "+++ ".starts_with(l)))
+                    || begins == Some(true) && text[a..].matches('\n').count() > 8
             }
             _ => true,
+        }
+    }
+
+    /// Does a file with numbered lines begin here, and which kind is it?
+    fn listing(&mut self, text: &str, a: usize, b: usize) -> Option<(File, Name)> {
+        let (len, n) = numbered(&text[a..b])?;
+        // one number alone can be anything, unless it is all there is
+        let below = text[b..].strip_prefix('\n').and_then(|t| t.lines().next());
+        // right below the name of a file it is clear
+        let head =
+            text[..a].lines().next_back().map(str::trim).is_some_and(|l| !l.contains(' ') && (is_markdown(bare(l)) || code::find_path(bare(l)).is_some()));
+        match below {
+            Some(l) if head && (numbered(l).is_some() || l.trim().is_empty() || is_left_out(l)) => {}
+            // a search in this file, or the file itself
+            Some(l) => {
+                let m = numbered(l)?.1;
+                let all = || text[a..a + code::floor(&text[a..], 2000)].lines().map_while(|l| Some(&l[numbered(l)?.0..])).collect::<Vec<_>>().join("\n");
+                // with jumps it can be words about the file
+                (m == n + 1 || m > n && guess::share(&all()).is_some_and(|s| s > 0.5)).then_some(())?
+            }
+            None if head => {}
+            None => (!self.growing && self.path.is_some()).then_some(())?,
+        }
+        // the text itself knows best
+        let above: Vec<&str> = text[..a].lines().rev().filter(|l| !l.trim().is_empty() && l.len() < 500).take(2).collect();
+        let words = above.iter().flat_map(|l| l.split_whitespace().rev()).map(bare);
+        let file = words.chain(self.path.as_deref()).find_map(|p| match is_markdown(p) {
+            true => Some((File::Markdown, "")),
+            false => code::named_path(p).map(|n| (File::Code(Some(n.0)), n.1)),
+        });
+        // lines around a hit: nothing but `grep` writes them like this
+        let around = text[a..a + len].ends_with('-') || below.is_some_and(|l| numbered(l).is_some_and(|n| l[..n.0].ends_with('-')));
+        let by = if file.is_some() { By::Path } else { By::Looks };
+        let file = match file {
+            None if around => {
+                let all = &text[a..a + code::floor(&text[a..], 6000)];
+                let all: Vec<&str> = all.lines().map_while(|l| Some(&l[numbered(l)?.0..])).collect();
+                guess::lang(&all.join("\n")).map_or((File::Code(None), ""), |n| (File::Code(Some(n.0)), n.1))
+            }
+            None => {
+                // once for lines that belong together
+                if text[..a].lines().next_back().is_some_and(|l| numbered(l).is_some()) {
+                    return None;
+                }
+                let words = above.iter().flat_map(|l| l.split_whitespace().rev()).map(bare);
+                let is_text = words.chain(self.path.as_deref()).any(|p| [".txt", ".log", ".csv", ".out"].iter().any(|e| p.ends_with(e)));
+                let all = &text[a..a + code::floor(&text[a..], 6000)];
+                let all: Vec<&str> = all.lines().map_while(|l| Some(&l[numbered(l)?.0..])).collect();
+                let all = all.join("\n");
+                match is_text {
+                    true => (File::Code(None), ""),
+                    // the looks have to do, and some lines
+                    false if !self.growing && all.lines().take(3).count() > 2 && guess::share(&all).is_some_and(|s| s > 0.5) => {
+                        let n = guess::lang(&all).filter(|n| n.1 != "?")?;
+                        (File::Code(Some(n.0)), n.1)
+                    }
+                    false => return None,
+                }
+            }
+            f => f?,
+        };
+        if let (File::Code(Some(l)), name) = file {
+            self.say_lang("──", Some((l, name)), a, a);
+        }
+        let name = match file {
+            (File::Markdown, _) => Name { lang: "markdown", by },
+            (File::Code(Some(_)), lang) => Name { lang, by },
+            _ => Name::default(),
+        };
+        Some((file.0, name))
+    }
+
+    /// A line of a diff without marks around it.
+    fn changed(&mut self, text: &str, a: usize, b: usize, block: &mut Block) {
+        let Block::Diff { left, words } = block else { return };
+        let s = &text[a..b];
+        if *left == (0, 0) {
+            if let Some(n) = hunk(s) {
+                *left = n;
+            } else if let Some(p) = s.strip_prefix("+++ ").or(s.strip_prefix("diff ").and_then(|p| p.rsplit(' ').next())) {
+                *words = is_markdown(p.split('\t').next().unwrap_or(p));
+            }
+        } else {
+            let (old, new) = match s.as_bytes().first() {
+                Some(b'-') => (1, 0),
+                Some(b'+') => (0, 1),
+                Some(b'\\') => (0, 0),
+                _ => (1, 1),
+            };
+            *left = (left.0.saturating_sub(old), left.1.saturating_sub(new));
+        }
+        let room = self.room;
+        self.room.wrap |= *words;
+        self.code(text, a, a, b, code::find("diff"), &mut Open::No, &[]);
+        self.room = room;
+    }
+
+    /// A line of a file with numbers.
+    fn listed(&mut self, text: &str, a: usize, b: usize, block: &mut Block) {
+        let Block::Listing { file, open, fence, hits, .. } = block else { return };
+        let s = &text[a..b];
+        let n = match hits {
+            true => hit(s),
+            false => numbered(s).map(|n| n.0),
+        };
+        let Some(n) = n else {
+            // the name of the file, or nothing between two lines
+            let st = if *hits { Style::new().fg(Color::Blue).bold() } else { DIM };
+            return self.rows.extend(flow(text, vec![Piece::src(a, b, st)], &[], &[], self.w, true, a));
+        };
+        let md = match file {
+            File::Code(l) => {
+                let front = [Piece::own(a, a + n, s[..n].replace('\t', " "), number_style(s))];
+                return self.code(text, a, a + n, b, *l, open, &front);
+            }
+            File::Markdown => a + n + s[n..].starts_with(' ') as usize,
+        };
+        let front = Piece::own(a, md, number_of(&text[a..md]), number_style(s));
+        let t = text[md..b].trim();
+        let mark = t.chars().next().filter(|c| "`~".contains(*c)).unwrap_or(' ');
+        let len = t.chars().take_while(|c| *c == mark).count();
+        let edge = |s: String| Row { at: a, pieces: vec![front.clone(), Piece::own(md, b, s, DIM)], ..Row::default() };
+        match fence {
+            Some((m, l, _)) if *m == mark && len >= *l && t.len() == len => {
+                self.rows.push(edge("└─".into()));
+                *fence = None;
+            }
+            Some((_, _, lang)) => {
+                let lang = *lang;
+                self.code(text, a, md, b, lang, open, &[front, Piece::own(md, md, "│ ", DIM)]);
+            }
+            None if len >= 3 && mark != ' ' && !t[len..].contains('`') => {
+                let name = t[len..].trim();
+                self.rows.push(edge(format!("┌─ {name}")));
+                *open = Open::No;
+                *fence = Some((mark, len, code::find(name)));
+            }
+            None => {
+                let w = self.w.saturating_sub(front.text("").width());
+                if w < 20 {
+                    return self.rows.extend(plain(text, a, b, self.w));
+                }
+                let rest = Piece::own(a, a, " ".repeat(self.w - w), DIM);
+                for (i, mut r) in text_line(text, md, b, w, false).into_iter().enumerate() {
+                    if i == 0 {
+                        r.at = a;
+                    }
+                    let mut p = if i == 0 { front.clone() } else { rest.clone() };
+                    if i > 0 {
+                        (p.a, p.b) = (r.at, r.at);
+                    }
+                    r.pieces.insert(0, p);
+                    self.rows.push(r);
+                }
+            }
         }
     }
 
@@ -378,7 +887,7 @@ impl Formatter {
             None => line.to_string(),
         };
         let s: String = s.chars().take(self.w).collect();
-        self.rows.push(Row { at: a, pieces: vec![Piece::own(a, b, s, DIM)], pic: None, slides: None });
+        self.rows.push(Row { at: a, pieces: vec![Piece::own(a, b, s, DIM)], ..Row::default() });
     }
 
     /// A line of code. `front` goes before it.
@@ -416,12 +925,12 @@ impl Formatter {
         let t = s.trim();
         let lead = s.len() - s.trim_start().len();
         match block {
-            Block::Fence { mark, len, indent, lang, open, lines } => {
+            Block::Fence { mark, len, indent, lang, open, lines, .. } => {
                 let ticks = t.chars().take_while(|c| *c == *mark).count();
                 if *len > 0 && ticks >= *len {
                     let name = t[ticks..].trim();
                     if name.is_empty() || !is_name(name) {
-                        self.rows.push(Row { at: a, pieces: vec![Piece::own(a, b, ending(*lines, name, self.w), DIM)], pic: None, slides: None });
+                        self.rows.push(Row { at: a, pieces: vec![Piece::own(a, b, ending(*lines, name, self.w), DIM)], ..Row::default() });
                         *block = Block::Text;
                         return;
                     }
@@ -436,22 +945,26 @@ impl Formatter {
                 if *len > 0 && !open_end && t.len() > *len && t.ends_with("```") && *mark == '`' && t.matches("```").count() == 1 {
                     let end = a + s.trim_end().len() - 3;
                     self.code(text, a, from, end.max(from), *lang, open, &[Piece::own(a, a, "│ ", DIM)]);
-                    self.rows.push(Row { at: end.max(a), pieces: vec![Piece::own(end, b, ending(*lines + 1, "", self.w), DIM)], pic: None, slides: None });
+                    self.rows.push(Row { at: end.max(a), pieces: vec![Piece::own(end, b, ending(*lines + 1, "", self.w), DIM)], ..Row::default() });
                     *block = Block::Text;
                     return;
                 }
                 *lines += 1;
                 let bar: &[Piece] = if *len > 0 { &[Piece::own(a, a, "│ ", DIM)] } else { &[] };
+                // a letter or a report in a block: nobody wants to scroll sideways to read it
+                let wrap = self.room.wrap;
+                self.room.wrap |= lang.is_none() && is_sentence(s);
                 self.code(text, a, from, b, *lang, open, bar);
+                self.room.wrap = wrap;
             }
-            Block::Loose { lang, open } => {
+            Block::Loose { lang, open, .. } => {
                 let ticks = t.bytes().take_while(|c| *c == b'`').count();
                 if ticks >= 3 {
                     let after = &text[b..];
                     let after = &after[..fences(after).next().map_or(after.len(), |f| f.0)];
                     if ticks == t.len() && guess::share(after).is_none_or(|c| c < 0.5) && !self.growing {
                         // the end of a block whose start is missing
-                        self.rows.push(Row { at: a, pieces: vec![Piece::own(a, b, "└─", DIM)], pic: None, slides: None });
+                        self.rows.push(Row { at: a, pieces: vec![Piece::own(a, b, "└─", DIM)], ..Row::default() });
                         *block = Block::Text;
                         return;
                     }
@@ -459,9 +972,35 @@ impl Formatter {
                     return self.line(text, a, b, block, open_end);
                 }
                 let (n, by_path) = guess::number(s);
-                let front: &[Piece] = if n > 0 { &[Piece::own(a, a + n, s[..n].replace('\t', " "), DIM)] } else { &[] };
+                let front: &[Piece] = if n > 0 { &[Piece::own(a, a + n, s[..n].replace('\t', " "), number_style(s))] } else { &[] };
                 self.code(text, a, a + n, b, by_path.or(*lang), open, front);
             }
+            Block::Listing { .. } => self.listed(text, a, b, block),
+            Block::Message(lang, _) => {
+                let (n, kind) = message(s).unwrap_or((0, Shown::Words));
+                let has = |c| s[n..].contains(c);
+                let st = match kind {
+                    Shown::Code => {
+                        let front = match s[..n].trim_end().chars().next_back() {
+                            Some('+') => Style::new().fg(Color::Green),
+                            Some('-') => Style::new().fg(Color::Red),
+                            _ => DIM,
+                        };
+                        return self.code(text, a, a + n, b, *lang, &mut Open::No, &[Piece::own(a, a + n, &s[..n], front)]);
+                    }
+                    Shown::Marks if has('^') => Style::new().fg(Color::Red),
+                    Shown::Marks if has('+') => Style::new().fg(Color::Green),
+                    Shown::Marks => Style::new().fg(Color::Blue),
+                    Shown::Words => DIM,
+                };
+                let mut p = vec![Piece::src(a + n, b, st)];
+                tabs(text, &mut p);
+                self.rows.extend(match kind {
+                    Shown::Words => flow(text, p, &[], &[], self.w, true, a),
+                    _ => code_rows(text, p, &[Piece::own(a, a + n, &s[..n], DIM)], self.room, a),
+                });
+            }
+            Block::Diff { .. } => self.changed(text, a, b, block),
             Block::Math(close) => {
                 let (inner, ends) = match s.find(close.as_str()) {
                     Some(i) => (a + i, true),
@@ -477,7 +1016,8 @@ impl Formatter {
                 let len = t.chars().take_while(|c| *c == mark).count();
                 if (mark == '`' || mark == '~') && len >= 3 && !(mark == '`' && t[len..].contains('`')) {
                     let name = t[len..].trim();
-                    let head = Row { at: a, pieces: vec![Piece::own(a, b, format!("┌─ {name}"), DIM)], pic: None, slides: None };
+                    let short: String = format!("┌─ {name}").chars().take(self.w).collect();
+                    let head = Row { at: a, pieces: vec![Piece::own(a, b, short, DIM)], ..Row::default() };
                     if !name.is_empty() {
                         self.rows.push(head);
                     }
@@ -487,14 +1027,17 @@ impl Formatter {
                             let body = &text[(b + 1).min(text.len())..];
                             let body = &body[..code::floor(body, 20_000)];
                             let body = &body[..fences(body).next().map_or(body.len(), |f| f.0)];
-                            let lang = if n.is_empty() {
-                                let named = before_path(text, a).or_else(|| guess::lang(body));
+                            let (lang, name) = if n.is_empty() {
+                                let (named, name) = self.name_block(before_path(text, a), || guess::lang(body));
                                 self.say_lang("┌─", named, a, b);
-                                named.map(|n| n.0)
+                                (named.map(|n| n.0), name)
                             } else {
-                                code::find(n)
+                                let l = code::find(n);
+                                // its own name if it shares an entry with others
+                                let name = code::named(n).map_or(Name::said(l), |n| Name { lang: n.1, by: By::Said });
+                                (l, if l.is_some() { name } else { Name::default() })
                             };
-                            Block::Fence { mark, len, indent: lead, lang, open: lang.map_or(Open::No, |l| l.opening(body)), lines: 0 }
+                            Block::Fence { mark, len, indent: lead, lang, name, open: lang.map_or(Open::No, |l| l.opening(body)), lines: 0 }
                         }
                     };
                     return;
@@ -534,7 +1077,7 @@ impl Formatter {
                 let links = if open_end { vec![] } else { links(s) };
                 if links.iter().any(|l| l.starts_with("data:")) {
                     // nobody wants to read that
-                    self.rows.push(Row { at: a, pieces: vec![Piece::own(a, b, "[image]", DIM)], pic: None, slides: None });
+                    self.rows.push(Row { at: a, pieces: vec![Piece::own(a, b, "[image]", DIM)], ..Row::default() });
                 } else {
                     self.rows.extend(text_line(text, a, b, self.w, open_end));
                 }
@@ -548,6 +1091,9 @@ impl Formatter {
 
     /// The rows of a picture, spread over the bytes `a..b` so that it scrolls in row by row.
     fn picture(&mut self, key: &str, a: usize, b: usize) {
+        if self.no_pictures {
+            return;
+        }
         self.pictures = true;
         let mut say = |s: String| {
             let p = vec![Piece::own(a, a, format!("▣ {s}"), DIM)];
@@ -566,7 +1112,7 @@ impl Formatter {
         let (cols, rows) = fit(p.size, self.room);
         for row in 0..rows {
             let at = a + (b - a) * row as usize / rows as usize;
-            self.rows.push(Row { at, pieces: vec![], pic: Some(Strip { pic: p.clone(), row, cols, rows }), slides: None });
+            self.rows.push(Row { at, pieces: vec![], pic: Some(Strip { pic: p.clone(), row, cols, rows }), ..Row::default() });
         }
     }
 
@@ -582,6 +1128,11 @@ impl Formatter {
     }
 }
 
+fn named(mut v: Vec<Row>, what: &'static str) -> Vec<Row> {
+    v.iter_mut().filter(|r| r.why.what.is_empty()).for_each(|r| r.why.what = what);
+    v
+}
+
 /// The last row of a block of code.
 fn ending(lines: usize, name: &str, w: usize) -> String {
     let n = match lines {
@@ -593,7 +1144,7 @@ fn ending(lines: usize, name: &str, w: usize) -> String {
 }
 
 /// The lines with ``` marks: (place, name).
-fn fences(text: &str) -> impl Iterator<Item = (usize, &str)> {
+pub fn fences(text: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut at = 0;
     text.split('\n').filter_map(move |l| {
         let from = at;
@@ -602,6 +1153,18 @@ fn fences(text: &str) -> impl Iterator<Item = (usize, &str)> {
         let name = t.strip_prefix("```").or(t.strip_prefix("~~~"))?.trim_start_matches(['`', '~']).trim();
         (!name.contains('`')).then_some((from, name))
     })
+}
+
+/// Is this line made of words, and not a column of a table, a drawing or a command?
+fn is_sentence(s: &str) -> bool {
+    let t = s.trim();
+    if ["// ", " = ", "/*"].iter().any(|m| t.contains(m)) || guess::line(s) == Looks::SureCode {
+        return false;
+    }
+    let all = t.split(' ').count();
+    let words =
+        t.split(' ').filter(|w| bare(w).trim_end_matches(['.', ';', '!', '?']).chars().all(|c| c.is_alphabetic() || "-'’/".contains(c)) && w.len() > 1).count();
+    all >= 8 && words * 3 >= all * 2 && !t.contains("   ") && !t.starts_with(['|', '$', '>', '│', '+'])
 }
 
 /// Can this be the name of a language behind a mark?
@@ -618,6 +1181,15 @@ fn is_name(s: &str) -> bool {
 /// of that block, and all the others would be taken for their opposite too. Returns the place
 /// where the code begins.
 fn starts_inside(text: &str) -> Option<usize> {
+    // the marks in a diff belong to the file
+    let mut at = 0;
+    for l in text.split_inclusive('\n') {
+        if diff_at(text, at) {
+            break;
+        }
+        at += l.len();
+    }
+    let text = &text[..at];
     let mut f = fences(text);
     let (first, name) = f.next()?;
     if !name.is_empty() {
@@ -647,14 +1219,175 @@ fn starts_inside(text: &str) -> Option<usize> {
     cut.then_some(from)
 }
 
-/// The language that a file name in the lines before tells, as in "# FILE src/main.rs".
+/// A word without the marks around it.
+fn bare(w: &str) -> &str {
+    let w = w.trim_matches(['`', '*', ':', '(', ')', '"', '\'', ',', '[', ']', '=', '§', '¶']);
+    // oh-my-pi writes [path#A1B2], with a name for this version of the file
+    w.rsplit_once('#').filter(|(p, t)| p.contains('.') && (2..=8).contains(&t.len()) && t.bytes().all(|c| c.is_ascii_alphanumeric())).map_or(w, |x| x.0)
+}
+
+/// Lines were left out of a listing here.
+fn is_left_out(s: &str) -> bool {
+    ["...", "…", "⋮", "⋯", "--"].contains(&s.trim())
+}
+
+/// How the number of a line looks: in colour if the line came or went.
+fn number_style(s: &str) -> Style {
+    match guess::sign(s) {
+        Some('+') => Style::new().fg(Color::Green),
+        Some(_) => Style::new().fg(Color::Red),
+        None => DIM,
+    }
+}
+
+fn is_markdown(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    [".md", ".mdx", ".markdown"].iter().any(|e| p.len() > e.len() && p.ends_with(e))
+}
+
+/// Lines of a diff before its first part.
+const DIFF_HEADS: &[&str] = &[
+    "index ",
+    "--- ",
+    "+++ ",
+    "new file mode ",
+    "deleted file mode ",
+    "old mode ",
+    "new mode ",
+    "similarity index ",
+    "dissimilarity index ",
+    "rename from ",
+    "rename to ",
+    "copy from ",
+    "copy to ",
+    "Binary files ",
+    "GIT binary patch",
+    "=====",
+];
+
+/// How many old and new lines follow: `@@ -1,7 +1,9 @@`.
+fn hunk(s: &str) -> Option<(usize, usize)> {
+    let (old, new) = s.strip_prefix("@@ -")?.split_once(" @@")?.0.split_once(" +")?;
+    let n = |s: &str| {
+        let (a, b) = s.split_once(',').unwrap_or((s, "1"));
+        a.parse::<usize>().ok().and(b.parse().ok())
+    };
+    Some((n(old)?, n(new)?))
+}
+
+/// Does a diff begin or go on with the line at `a`?
+fn diff_at(text: &str, a: usize) -> bool {
+    let t = &text[a..];
+    if !t.starts_with(['d', '-', '@', 'I']) {
+        return false;
+    }
+    let mut l = t.split('\n');
+    let s = l.next().unwrap_or("");
+    let next = l.next().unwrap_or("");
+    s.starts_with("diff --git ")
+        || hunk(s).is_some()
+        || s.starts_with("--- ") && next.starts_with("+++ ")
+        || s.starts_with("Index: ") && next.starts_with("=====")
+}
+
+/// The number before a line, and how long it is with its mark: `12:`, `12|`, and `12-` as `grep`
+/// has it around a hit.
+fn numbered(s: &str) -> Option<(usize, usize)> {
+    if let Some(n) = guess::count(s) {
+        return Some((guess::number(s).0, n));
+    }
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
+    ((1..=7).contains(&n) && s[n..].starts_with('-')).then(|| Some((n + 1, s[..n].parse().ok()?)))?
+}
+
+/// What is before a line that a search found: `  Line 12: ` or `12:`.
+fn hit(s: &str) -> Option<usize> {
+    let t = s.trim_start();
+    let Some(r) = t.strip_prefix("Line ") else { return numbered(s).filter(|_| t.len() + 1 >= s.len()).map(|n| n.0) };
+    let n = r.bytes().take_while(u8::is_ascii_digit).count();
+    let end = s.len() - r.len() + n + 1;
+    (n > 0 && r[n..].starts_with(':')).then(|| end + s[end..].starts_with(' ') as usize)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    Code,
+    /// what stands below the code, and points at it
+    Marks,
+    Words,
+}
+
+/// A line in the message of a compiler: what is before the code in it, and what it is.
+fn message(s: &str) -> Option<(usize, Shown)> {
+    let t = s.trim_start();
+    let lead = s.len() - t.len();
+    let n = t.bytes().take_while(u8::is_ascii_digit).count();
+    let mut r = &t[n..];
+    if n > 0 {
+        // `12 |`, and `12 -` and `12 +` of a proposal
+        let change = [" - ", " + "].iter().any(|m| r.starts_with(m)) || r == " -" || r == " +";
+        if change || r.starts_with(" ~ ") {
+            return Some(((lead + n + 3).min(s.len()), Shown::Code));
+        }
+        r = r.trim_start();
+    }
+    if let Some(mut c) = r.strip_prefix('|') {
+        // the bar of a place over several lines
+        while let Some(t) = c.trim_start().strip_prefix('|').filter(|t| t.is_empty() || t.starts_with([' ', '_'])) {
+            c = t;
+        }
+        return Some((s.len() - c.len(), if n > 0 { Shown::Code } else { Shown::Marks }));
+    }
+    let words = ["= ", "--> ", "::: ", "help: ", "note: "].iter().any(|m| t.starts_with(m)) || t == "..." || t.starts_with("...") && t.ends_with('|');
+    (n == 0 && words).then_some((0, Shown::Words))
+}
+
+/// The file in `--> src/a.rs:12:5` and `src/a.c:12:5: error: …`.
+fn place(s: &str) -> Option<&str> {
+    let t = s.trim_start();
+    let t = t.strip_prefix("--> ").unwrap_or(t);
+    let mut w = t.split(':');
+    let (p, a, b) = (w.next()?, w.next()?, w.next()?);
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    (p.contains('.') && !p.contains(' ') && number(a) && number(b.trim_end())).then_some(p)
+}
+
+/// Do lines with numbers go on below the line that ends at `b`?
+fn after_gap(text: &str, b: usize) -> bool {
+    text[b..].lines().skip(1).find(|l| !l.trim().is_empty()).is_some_and(|l| numbered(l).is_some())
+}
+
+/// Is this the name of a file, with the lines below it that a search found there?
+fn found_in(s: &str, below: &str, rest: &str) -> Option<File> {
+    let p = s.trim_end().trim_end_matches(':');
+    let p = if p.contains(' ') { p } else { bare(p) };
+    hit(below).filter(|_| p.len() > 2 && !p.contains([' ', '`', '<', '"']) && p.contains(['/', '.']) && hit(s).is_none())?;
+    // a whole file is something else
+    let next = rest.strip_prefix('\n').and_then(|t| t.split('\n').next()).and_then(numbered);
+    if numbered(below).is_some_and(|n| n.1 == 1 || next.is_some_and(|m| m.1 == n.1 + 1)) {
+        return None;
+    }
+    Some(if is_markdown(p) { File::Markdown } else { File::Code(code::find_path(p)) })
+}
+
+/// The number before a line of a file, with the space behind it.
+fn listed(s: &str) -> usize {
+    let n = guess::number(s).0;
+    n + s[n..].starts_with(' ') as usize
+}
+
+/// How that looks.
+fn number_of(s: &str) -> String {
+    let s = s.replace('\t', " ");
+    if s.ends_with(' ') { s } else { s + " " }
+}
+
+/// The language that a file name in the lines before tells, as in "# FILE src/main.rs". A whole
+/// sentence may speak of any file.
 fn before_path(text: &str, a: usize) -> Option<Named> {
     let l = text[..a].rsplit('\n').filter(|l| !l.trim().is_empty()).take(2);
-    let words = l.filter(|l| l.len() < 300).flat_map(|l| l.split_whitespace().rev());
-    words
-        .map(|w| w.trim_matches(['`', '*', ':', '(', ')', '"', '\'', ',', '[', ']', '=']))
-        .filter(|w| w.len() > 3 && w.contains('.'))
-        .find_map(code::named_path)
+    let words = l.filter(|l| l.len() < 300 && l.split_whitespace().count() < 7).flat_map(|l| l.split_whitespace().rev());
+    words.map(bare).filter(|w| w.len() > 3 && w.contains('.')).find_map(code::named_path)
 }
 
 /// Columns and rows for a picture: its own size, or as much of it as there is room for.
@@ -692,7 +1425,7 @@ fn links(s: &str) -> Vec<&str> {
 }
 
 fn plain(text: &str, a: usize, b: usize, w: usize) -> Vec<Row> {
-    let row = |r: (usize, usize)| Row { at: a + r.0, pieces: vec![Piece::src(a + r.0, a + r.1, Style::new())], pic: None, slides: None };
+    let row = |r: (usize, usize)| Row { at: a + r.0, pieces: vec![Piece::src(a + r.0, a + r.1, Style::new())], ..Row::default() };
     wrap(&text[a..b], w).into_iter().map(row).collect()
 }
 
@@ -705,13 +1438,22 @@ fn tabs(text: &str, p: &mut [Piece]) {
     }
 }
 
+/// Each character and its columns. A sign that asks for the picture of a letter makes it wider.
+fn columns(l: &str) -> impl Iterator<Item = (usize, char, usize)> {
+    l.char_indices().map(|(i, c)| {
+        let w = c.width().unwrap_or(0);
+        (i, c, if w == 1 && !c.is_ascii() && l[i + c.len_utf8()..].starts_with('\u{fe0f}') { 2 } else { w })
+    })
+}
+
 /// The rows of one line of text, as byte ranges. Breaks at spaces where that is possible.
 fn wrap(l: &str, w: usize) -> Vec<(usize, usize)> {
     let mut out = vec![];
     // start of the row, place after its last space, width up to there, width so far
     let (mut start, mut space, mut at_space, mut width) = (0, 0, 0, 0);
-    for (i, c) in l.char_indices() {
-        let cw = c.width().unwrap_or(0);
+    // the same for the last / in a long path
+    let (mut slash, mut at_slash) = (0, 0);
+    for (i, c, cw) in columns(l) {
         if width + cw > w {
             if c == ' ' {
                 // a space at the edge is the break itself
@@ -719,14 +1461,21 @@ fn wrap(l: &str, w: usize) -> Vec<(usize, usize)> {
                 (start, width) = (i + 1, 0);
                 continue;
             }
-            let end = if space > start { space } else { i };
+            let (end, before) = match () {
+                _ if space > start => (space, at_space),
+                _ if slash > start && at_slash * 2 > w => (slash, at_slash),
+                _ => (i, width),
+            };
             out.push((start, end));
-            width = if space > start { width - at_space } else { 0 };
+            width -= before;
+            at_slash = at_slash.saturating_sub(before);
             start = end;
         }
         width += cw;
         if c == ' ' {
             (space, at_space) = (i + 1, width);
+        } else if c == '/' {
+            (slash, at_slash) = (i + 1, width);
         }
     }
     out.push((start, l.len()));
@@ -740,10 +1489,13 @@ fn width(text: &str, p: &[Piece]) -> usize {
 /// The rows of a line of code: one that slides, or several if it is very long.
 fn code_rows(text: &str, p: Vec<Piece>, front: &[Piece], r: Room, at: usize) -> Vec<Row> {
     if r.wrap || width(text, &p) > WIDE {
-        return flow(text, p, front, front, r.w.max(1), false, at);
+        // a number belongs to the first row only
+        let blank = |c: char| if c == '│' { c } else { ' ' };
+        let rest: Vec<Piece> = front.iter().map(|p| Piece::own(p.a, p.b, p.text(text).chars().map(blank).collect::<String>(), p.st)).collect();
+        return flow(text, p, front, &rest, r.w.max(1), false, at);
     }
     let pieces = front.iter().cloned().chain(p).collect();
-    vec![Row { at, pieces, pic: None, slides: Some(front.len()) }]
+    vec![Row { at, pieces, slides: Some(front.len()), ..Row::default() }]
 }
 
 /// Puts pieces on rows of width `w`, with something in front of the first row and of the others.
@@ -777,20 +1529,25 @@ fn flow(text: &str, p: Vec<Piece>, first: &[Piece], rest: &[Piece], w: usize, wo
         }
         let start = if out.is_empty() { at } else { pieces.get(fixed).map_or(at, |p| p.a).max(out.last().unwrap().at) };
         pieces[..fixed].iter_mut().for_each(|p| (p.a, p.b) = (start, start));
-        out.push(Row { at: start, pieces, pic: None, slides: None });
+        out.push(Row { at: start, pieces, ..Row::default() });
     }
     out
 }
 
+/// For code: every space counts, and a row ends at one only if that leaves little room empty.
 fn hard_wrap(l: &str, w: usize) -> Vec<(usize, usize)> {
     let (mut out, mut start, mut width) = (vec![], 0, 0);
-    for (i, c) in l.char_indices() {
-        let cw = c.width().unwrap_or(0);
+    let (mut space, mut at_space) = (0, 0);
+    for (i, c, cw) in columns(l) {
         if width + cw > w && i > start {
-            out.push((start, i));
-            (start, width) = (i, 0);
+            let (end, before) = if space > start && at_space * 3 > w * 2 { (space, at_space) } else { (i, width) };
+            out.push((start, end));
+            (start, width) = (end, width - before);
         }
         width += cw;
+        if c == ' ' {
+            (space, at_space) = (i + 1, width);
+        }
     }
     out.push((start, l.len()));
     out
@@ -810,7 +1567,7 @@ fn text_line(text: &str, a: usize, b: usize, w: usize, open: bool) -> Vec<Row> {
     // a rule
     let marks: String = t.chars().filter(|c| *c != ' ').collect();
     if marks.len() >= 3 && ["-", "*", "_"].iter().any(|m| marks.trim_matches(m.chars().next().unwrap()).is_empty()) {
-        return vec![Row { at: a, pieces: vec![own(a, b, "─".repeat(w), DIM)], pic: None, slides: None }];
+        return vec![Row { at: a, pieces: vec![own(a, b, "─".repeat(w), DIM)], ..Row::default() }];
     }
     // a heading
     let level = t.bytes().take_while(|&c| c == b'#').count();
@@ -839,7 +1596,7 @@ fn text_line(text: &str, a: usize, b: usize, w: usize, open: bool) -> Vec<Row> {
         let note = [("NOTE", Color::Blue), ("TIP", Color::Green), ("IMPORTANT", Color::Magenta), ("WARNING", Color::Yellow), ("CAUTION", Color::Red)];
         if let Some(n) = note.iter().find(|n| text[at..b].trim() == format!("[!{}]", n.0)) {
             front.push(own(at, b, n.0.into(), Style::new().fg(n.1).bold()));
-            return vec![Row { at: a, pieces: front, pic: None, slides: None }];
+            return vec![Row { at: a, pieces: front, ..Row::default() }];
         }
     }
     if front.is_empty() {
@@ -995,7 +1752,10 @@ fn inline(text: &str, a: usize, b: usize, st: Style, open: bool, depth: usize, o
                 let end = find(from, if n == 2 { "$$" } else { "$" }).filter(|&e| {
                     // prices are not math: "$5 and $6"
                     let last = text[..e].chars().next_back().unwrap_or(' ');
-                    n == 2 || !(first.is_whitespace() || last.is_whitespace() || last == '\\' || text[e + 1..b].starts_with(|c: char| c.is_ascii_digit()))
+                    // and neither are the variables of a shell: "$a/$b", "$(id) $c"
+                    let shell = last.is_ascii_punctuation() && "\"'/=:(-,;&|<".contains(last)
+                        || text[e + 1..b].starts_with(|c: char| c.is_alphanumeric() || "({_?#@".contains(c));
+                    n == 2 || !(shell || first.is_whitespace() || last.is_whitespace() || last == '\\')
                 });
                 match end {
                     Some(e) if e > from => {
@@ -1077,11 +1837,14 @@ fn inline(text: &str, a: usize, b: usize, st: Style, open: bool, depth: usize, o
 // ---------------------------------------------------------------- tables
 
 /// Is this line the head of a table? None: the line below is not there yet.
-fn table_starts(text: &str, a: usize, b: usize, next: usize) -> Option<bool> {
+/// `skip`: how much stands before the table in a line.
+fn table_starts(text: &str, a: usize, b: usize, next: usize, skip: fn(&str) -> usize) -> Option<bool> {
+    let a = a + skip(&text[a..b]);
     let t = text[a..b].trim();
     if next == b || next >= text.len() {
         return if t.starts_with('|') { None } else { Some(false) };
     }
+    let next = next + skip(text[next..].split('\n').next().unwrap_or(""));
     let l = text[next..].split('\n').next().unwrap_or("").trim();
     let rule = l.contains('-') && l.chars().all(|c| " |:-".contains(c));
     if rule && l.contains('|') {
@@ -1129,18 +1892,23 @@ fn cells(text: &str, a: usize, b: usize) -> Vec<(usize, usize)> {
 }
 
 /// The table that starts at `a`, and the place of the first line after it.
-fn table(text: &str, a: usize, w: usize) -> (Vec<Row>, usize) {
+/// What `skip` leaves out goes in front of the rows.
+fn table(text: &str, a: usize, w: usize, skip: fn(&str) -> usize) -> (Vec<Row>, usize) {
+    let all = w;
     // (start of the line, cells)
     let mut lines: Vec<(usize, Vec<Vec<Piece>>)> = vec![];
     let mut align = vec![];
+    let mut fronts = vec![];
     let mut at = a;
     let mut n = 0;
     while at < text.len() {
         let b = text[at..].find('\n').map_or(text.len(), |i| at + i);
-        if n > 1 && !text[at..b].contains('|') {
+        let from = at + skip(&text[at..b]);
+        if n > 1 && (!text[at..b].contains('|') || from == at && skip(&text[a..]) > 0) {
             break;
         }
-        let c = cells(text, at, b);
+        fronts.push(if from > at { number_of(&text[at..from]) } else { String::new() });
+        let c = cells(text, from, b);
         if n == 1 {
             align = c.iter().map(|&(a, b)| (text[a..b].starts_with(':'), text[a..b].ends_with(':'))).collect();
         } else {
@@ -1155,6 +1923,8 @@ fn table(text: &str, a: usize, w: usize) -> (Vec<Row>, usize) {
         n += 1;
         at = (b + 1).min(text.len());
     }
+    let side = fronts.iter().map(|f| f.width()).max().unwrap_or(0);
+    let w = w.saturating_sub(side);
     let cols = lines[0].1.len();
     let mut wide: Vec<usize> = (0..cols).map(|i| lines.iter().map(|l| l.1.get(i).map_or(0, |c| width(text, c))).max().unwrap_or(0).max(1)).collect();
     let frame = 3 * cols.saturating_sub(1);
@@ -1163,7 +1933,7 @@ fn table(text: &str, a: usize, w: usize) -> (Vec<Row>, usize) {
         let rows = text[a..at].split_inclusive('\n').scan(a, |s, l| {
             let from = *s;
             *s += l.len();
-            Some(plain(text, from, from + l.trim_end_matches('\n').len(), w))
+            Some(plain(text, from, from + l.trim_end_matches('\n').len(), all))
         });
         return (rows.flatten().collect(), at);
     }
@@ -1175,7 +1945,12 @@ fn table(text: &str, a: usize, w: usize) -> (Vec<Row>, usize) {
     for (n, (line, row)) in lines.iter().enumerate() {
         let boxes: Vec<Vec<Row>> = (0..cols).map(|i| flow(text, row.get(i).cloned().unwrap_or_default(), &[], &[], wide[i], true, *line)).collect();
         for k in 0..boxes.iter().map(Vec::len).max().unwrap_or(1) {
+            // the line below the head has a number too
+            let front = if k > 0 { "" } else { &fronts[if n == 0 { 0 } else { n + 1 }] };
             let mut p: Vec<Piece> = vec![];
+            if side > 0 {
+                p.push(Piece::own(*line, *line, format!("{front:<side$}"), DIM));
+            }
             for i in 0..cols {
                 let own = |s: String, st| Piece::own(*line, *line, s, st);
                 if i > 0 {
@@ -1192,11 +1967,13 @@ fn table(text: &str, a: usize, w: usize) -> (Vec<Row>, usize) {
                 p.extend(c.iter().cloned());
                 p.push(own(" ".repeat(free - left), Style::new()));
             }
-            out.push(Row { at: *line, pieces: p, pic: None, slides: None });
+            out.push(Row { at: *line, pieces: p, ..Row::default() });
         }
         if n == 0 {
             let s: Vec<String> = wide.iter().map(|&w| "─".repeat(w)).collect();
-            out.push(Row { at: *line, pieces: vec![Piece::own(*line, *line, s.join("─┼─"), DIM)], pic: None, slides: None });
+            let front = fronts.get(1).map_or("", |f| f.as_str());
+            let s = format!("{front:<side$}{}", s.join("─┼─"));
+            out.push(Row { at: *line, pieces: vec![Piece::own(*line, *line, s, DIM)], ..Row::default() });
         }
     }
     (out, at)
@@ -1232,8 +2009,30 @@ fn call(text: &str, room: Room, files: &Files, mut blocks: Option<&mut Vec<Code>
         if open.is_some() && at < text.len() && !text[..at].ends_with('\n') {
             // no JSON after all
             let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
-            out.extend(plain(text, at, end, w));
+            out.extend(plain(text, at, end, w).into_iter().map(|r| Row { why: Why::code("call, not JSON", Name::default()), ..r }));
             at = (end + 1).min(text.len());
+        }
+    }
+    out
+}
+
+/// JSON as its fields. Several values can follow each other.
+fn values(text: &str, room: Room) -> Vec<Row> {
+    let mut out = vec![];
+    let mut at = 0;
+    while at < text.len() {
+        at += text[at..].len() - text[at..].trim_start().len();
+        if text[at..].starts_with(['{', '[']) {
+            if !out.is_empty() {
+                out.push(Row { at, ..Row::default() });
+            }
+            at = json(text, at, room, &Files::default(), &mut None, &mut out);
+        } else {
+            let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+            if at < end {
+                out.extend(plain(text, at, end, room.w.max(1)));
+            }
+            at = end;
         }
     }
     out
@@ -1399,6 +2198,13 @@ struct Fields<'a> {
     files: &'a Files,
 }
 
+/// Drops the name of a field, but not the mark of a list before it.
+fn take_mark(cur: &mut Vec<Piece>, out: &mut Vec<Row>) {
+    if let Some(p) = cur.drain(..).next().filter(|p| p.text("").ends_with("- ")) {
+        out.push(Row { at: p.a, pieces: vec![p], ..Row::default() });
+    }
+}
+
 /// A field that changes a file is shown as a diff. False if this is none.
 #[allow(clippy::too_many_arguments)]
 fn edit(
@@ -1415,20 +2221,32 @@ fn edit(
     out: &mut Vec<Row>,
 ) -> bool {
     let all = |l: &Lines| -> Vec<String> { if l.0.len() == 1 && l.0[0].text.is_empty() { vec![] } else { l.0.iter().map(|l| l.text.clone()).collect() } };
-    let own = all(lines);
+    // the line break at the end is no line of its own
+    let ends = |v: &[String]| v.len() > 1 && v.last().is_some_and(String::is_empty);
+    let mut own = all(lines);
+    let mut gone = known.old.as_ref().map(|o| all(&o.0)).unwrap_or_default();
+    if edits::OLD.contains(&key) && ends(&own) {
+        own.pop();
+    } else if edits::NEW.contains(&key) && ends(&gone) && (ends(&own) || !closed) {
+        gone.pop();
+        if ends(&own) {
+            own.pop();
+        }
+    }
     let own: Vec<&str> = own.iter().map(String::as_str).collect();
+    let room = Room { wrap: room.wrap || is_markdown(&known.path), ..room };
     // a place in the text, for a place in some lines
     let place = |l: &Lines, at: (usize, usize)| l.0.get(at.0).map_or(from, |l| l.place(at.1.min(l.text.len())));
     if ["input", "patch", "diff"].contains(&key) {
         let Some(v) = edits::patch(&own, closed, known.files) else { return false };
-        cur.clear();
+        take_mark(cur, out);
         diff(text, &v, &|_, at| place(lines, at), known.lang, depth, room, blocks, out);
         return true;
     }
     if edits::OLD.contains(&key) {
+        take_mark(cur, out);
         known.old = Some((Lines(lines.0.iter().map(|p| Part { text: p.text.clone(), map: p.map.clone(), at: p.at }).collect()), out.len()));
         let v = edits::replace(&own, None, &known.path, known.files);
-        cur.clear();
         diff(text, &v, &|_, at| place(lines, at), known.lang, depth, room, &mut None, out);
         return true;
     }
@@ -1436,12 +2254,11 @@ fn edit(
         && let Some((old, n)) = known.old.take()
     {
         out.truncate(n);
-        let gone = all(&old);
         let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
         let v = edits::replace(&gone, Some((&own, closed)), &known.path, known.files);
         // the lines before the first change are placed with the old ones
         let first = v.iter().position(|l| l.typed).unwrap_or(0);
-        cur.clear();
+        take_mark(cur, out);
         diff(text, &v, &|i, at| place(if v[i].sign == Sign::Old || i < first { &old } else { lines }, at), known.lang, depth, room, blocks, out);
         return true;
     }
@@ -1464,7 +2281,8 @@ fn diff(
     const NEW: Style = Style::new().fg(Color::Green);
     const OLD: Style = Style::new().fg(Color::Red);
     let digits = v.iter().filter(|l| l.sign != Sign::File).filter_map(|l| l.no).max().unwrap_or(0).to_string().len().max(3);
-    let mut lang = lang;
+    let (mut lang, mut room) = (lang, room);
+    let wrap = room.wrap;
     let mut open = Open::No;
     // new lines that belong together, to be copied
     let mut code: Option<Code> = None;
@@ -1492,8 +2310,13 @@ fn diff(
         let sign = match l.sign {
             Sign::File => {
                 lang = code::find_path(&l.text);
+                room.wrap = wrap || is_markdown(l.text.trim());
                 let (new, old) = edits::counts(l);
-                let mut p = vec![own(pad(depth) + &l.text, Style::new().fg(Color::Blue).bold())];
+                // the end of a long path says more than its start
+                let free = room.w.saturating_sub(2 * depth + 16).max(8);
+                let n = l.text.chars().count();
+                let name = if n > free { "…".to_string() + &l.text.chars().skip(n - free + 1).collect::<String>() } else { l.text.clone() };
+                let mut p = vec![own(pad(depth) + &name, Style::new().fg(Color::Blue).bold())];
                 p.extend((new > 0).then(|| own(format!("  +{new}"), NEW)));
                 p.extend((old > 0).then(|| own(format!("  -{old}"), OLD)));
                 out.push(Row { at, pieces: p, ..Row::default() });
@@ -1563,8 +2386,7 @@ fn diff(
     give(code);
 }
 
-/// The value of a field, from its lines: several lines get rows of their own, a single one goes
-/// behind the name in `cur`.
+/// `field_rows`, and why they look like that.
 #[allow(clippy::too_many_arguments)]
 fn field(
     text: &str,
@@ -1579,21 +2401,63 @@ fn field(
     blocks: &mut Option<&mut Vec<Code>>,
     out: &mut Vec<Row>,
 ) {
+    let n = out.len();
+    let why = field_rows(text, from, lines, closed, key, known, depth, cur, room, blocks, out);
+    out[n..].iter_mut().filter(|r| r.why == Why::default()).for_each(|r| r.why = why);
+}
+
+/// The value of a field, from its lines: several lines get rows of their own, a single one goes
+/// behind the name in `cur`.
+#[allow(clippy::too_many_arguments)]
+fn field_rows(
+    text: &str,
+    from: usize,
+    lines: Lines,
+    closed: bool,
+    key: &str,
+    known: &mut Fields,
+    depth: usize,
+    cur: &mut Vec<Piece>,
+    room: Room,
+    blocks: &mut Option<&mut Vec<Code>>,
+    out: &mut Vec<Row>,
+) -> Why {
     let w = room.w.max(1);
     let k = key.to_ascii_lowercase();
     if ["path", "file", "filename", "file_path", "filepath", "target_file"].contains(&k.as_str()) {
         known.path = lines.concat_text();
         known.lang = code::find_path(&known.path);
     }
-    if edit(text, from, &lines, closed, key, known, depth, cur, room, blocks, out) {
-        return;
+    // some calls say behind the code what it is
+    if known.path.is_empty() && known.lang.is_none() && lines.0.len() > 1 && closed {
+        let end = code::floor(text, lines.0.last().map_or(from, |l| l.place(l.text.len())));
+        let rest = &text[end..end + code::floor(&text[end..], 2000)];
+        let rest = &rest[..rest.find(['{', '}']).unwrap_or(rest.len())];
+        let later = |key: &str| {
+            let r = rest[rest.find(key)? + key.len()..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+            r.split('"').next()
+        };
+        if let Some(p) = ["\"path\"", "\"file_path\"", "\"filePath\""].iter().find_map(|k| later(k)) {
+            known.lang = code::find_path(p);
+        }
+        known.lang = known.lang.or_else(|| ["\"language\"", "\"lang\""].iter().find_map(|k| later(k)).and_then(code::named).map(|n| n.0));
     }
+    if edit(text, from, &lines, closed, key, known, depth, cur, room, blocks, out) {
+        return Why::code("edit", Name::said(known.lang));
+    }
+    let mut by = By::Said;
     let lang = match k.as_str() {
         "command" | "cmd" | "script" | "shell" => code::find("sh"),
         "patch" | "diff" => code::find("diff"),
         "sql" | "query" if lines.0.len() > 1 || k == "sql" => code::find("sql"),
-        "code" if known.lang.is_none() => guess::lang(&lines.join()).map(|n| n.0).or(code::find("?")),
-        k if ["content", "text", "code", "old", "new"].iter().any(|x| k.contains(x)) => known.lang,
+        "code" if known.lang.is_none() => {
+            by = By::Looks;
+            guess::lang(&lines.join()).map(|n| n.0).or(code::find("?"))
+        }
+        k if ["content", "text", "code", "old", "new"].iter().any(|x| k.contains(x)) => {
+            by = By::Path;
+            known.lang
+        }
         _ => None,
     };
     if k == "language" || k == "lang" {
@@ -1604,6 +2468,7 @@ fn field(
     let joined = lines.join();
     let code_like = lines.0.len() > 1 && guess::share(&joined).is_some_and(|s| s > 0.5);
     let lang = lang.or_else(|| {
+        by = By::Looks;
         if joined.contains("\n+") && k == "input" {
             code::find("diff")
         } else if code_like {
@@ -1613,6 +2478,42 @@ fn field(
         }
     });
     let many = lines.0.len() > 1;
+    // where the lines start in `joined`
+    let starts: Vec<usize> = std::iter::once(0).chain(joined.match_indices('\n').map(|m| m.0 + 1)).collect();
+    let place = |i: usize| {
+        let n = starts.partition_point(|&s| s <= i) - 1;
+        lines.0.get(n).map_or(from, |l| l.place((i - starts[n]).min(l.text.len())))
+    };
+    // rows of `joined`, as rows of the text, behind something
+    let within = |r: Row, front: &Piece| {
+        let at = place(r.at);
+        let inside = r.pieces.iter().map(|p| Piece::own(place(p.a), place(p.b), p.text(&joined), p.st));
+        let front = Piece { a: at, b: at, ..front.clone() };
+        Row { at, pieces: std::iter::once(front).chain(inside).collect(), slides: r.slides.map(|n| n + 1), why: r.why, ..Row::default() }
+    };
+    // JSON in a text, maybe with a word before it
+    if !many
+        && lang.is_none()
+        && joined.len() > SHORT_JSON
+        && joined.len() < 200_000
+        && let Some(n) = ["{\"", "[{\""].iter().filter_map(|s| joined.find(s)).min()
+        && (n == 0 || n < 40 && joined[..n].trim_end().ends_with(':') && joined[..n].split_whitespace().count() < 3)
+        && w > 2 * depth + 24
+    {
+        cur.push(Piece::own(place(0), place(n), &joined[..n], green));
+        let at = cur[0].a;
+        out.extend(flow(text, std::mem::take(cur), &[], &[], w, true, at));
+        let front = Piece::own(from, from, pad(depth), Style::new());
+        out.extend(values(&joined[n..], Room { w: w - 2 * depth, ..room }).into_iter().map(|mut r| {
+            r.at += n;
+            r.pieces.iter_mut().for_each(|p| (p.a, p.b) = (p.a + n, p.b + n));
+            within(r, &front)
+        }));
+        return Why::default();
+    }
+    // the mark of a list stands before the first line
+    let mark = (many && cur.len() == 1 && cur[0].text(text).ends_with("- ")).then(|| cur.remove(0));
+    let first = out.len();
     if many && !cur.is_empty() {
         let at = cur[0].a;
         let hang = [Piece::own(at, at, pad(depth + 1), Style::new())];
@@ -1622,7 +2523,18 @@ fn field(
         let last = lines.0.last().map_or(from, |l| l.place(l.text.len()));
         b.push(Code { a: from, b: last, text: joined.clone() });
     }
-    let bar = [Piece::own(from, from, pad(depth) + "│ ", DIM)];
+    let lead = mark.as_ref().map_or(pad(depth), |m| " ".repeat(m.text(text).width()));
+    let bar = [Piece::own(from, from, lead + "│ ", DIM)];
+    let text_file = known.path.is_empty() || is_markdown(&known.path);
+    let inner = w.saturating_sub(bar[0].text("").width());
+    if many && lang.is_none() && text_file && inner >= 20 && joined.len() < 200_000 {
+        let mut f = Formatter::new(Mode::Markdown, Room { w: inner, ..room });
+        f.no_pictures = true;
+        f.update(&joined, !closed);
+        out.extend(std::mem::take(&mut f.rows).into_iter().map(|r| within(r, &bar[0])));
+        put_mark(mark, first, text, out);
+        return Why::default();
+    }
     for l in &lines.0 {
         let mut p: Vec<Piece> = match lang.filter(|_| l.text.len() < LONG_LINE) {
             Some(g) => {
@@ -1638,6 +2550,22 @@ fn field(
             out.extend(flow(text, p, &bar, &bar, w, true, l.place(0)));
         } else {
             cur.extend(p);
+        }
+    }
+    put_mark(mark, first, text, out);
+    match lang {
+        Some(l) => Why::code("code", Name { lang: l.name(), by }),
+        None => Why::code("field", Name::default()),
+    }
+}
+
+/// Puts the mark of a list into the row `n`, in the place that is kept free for it.
+fn put_mark(mark: Option<Piece>, n: usize, text: &str, out: &mut [Row]) {
+    if let (Some(m), Some(r)) = (mark, out.get_mut(n)) {
+        let own = format!("{}│ ", m.text(text));
+        // in a narrow window there is no bar
+        if let Some(bar) = r.pieces.first_mut().filter(|b| b.own.as_ref().is_some_and(|o| o.width() == own.width() && o.ends_with("│ "))) {
+            bar.own = Some(own.into());
         }
     }
 }
@@ -1663,10 +2591,30 @@ fn json(text: &str, from: usize, room: Room, files: &Files, blocks: &mut Option<
         match t[i] {
             c @ (b'{' | b'[') => {
                 let empty = text[i + 1..].trim_start().starts_with(if c == b'{' { '}' } else { ']' });
+                // numbers fit on one row
+                let flat = text[i + 1..].find(['[', ']', '{', '"']).map(|n| i + 1 + n).filter(|&e| c == b'[' && !empty && t[e] == b']');
+                if let Some(e) = flat {
+                    if cur.is_empty() {
+                        cur.push(Piece::own(i, i, pad(open.len()) + if open.last() == Some(&false) { "- " } else { "" }, DIM));
+                    }
+                    cur.push(Piece::src(i, e + 1, Style::new().fg(Color::Cyan)));
+                    flush(&mut cur, open.len(), out);
+                    i = e + 1;
+                    if open.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
                 if empty {
                     cur.push(Piece::own(i, i + 1, if c == b'{' { "{}" } else { "[]" }, DIM));
                 } else if open.last() == Some(&false) && cur.is_empty() {
                     cur.push(Piece::own(i, i, pad(open.len()) + "- ", DIM));
+                    if c == b'{' {
+                        // the first field goes behind the mark
+                        open.push(true);
+                        i += 1;
+                        continue;
+                    }
                 }
                 flush(&mut cur, open.len(), out);
                 open.push(c == b'{');
@@ -1822,6 +2770,304 @@ mod tests {
         l.iter().flat_map(|l| &l.spans).find(|x| x.content.contains(part)).unwrap_or_else(|| panic!("{part} in {l:?}")).style
     }
 
+    /// The rows with what is known of the file that was asked for.
+    fn read(path: &str, s: &str, w: usize) -> Vec<String> {
+        let mut f = Formatter::new(Mode::Plain, Room { w, ..Room::default() });
+        f.path = Some(path.into());
+        f.update(s, false);
+        f.rows.iter().map(|r| r.line(s, usize::MAX, Style::new(), 0).to_string().trim_end().to_string()).collect()
+    }
+
+    #[test]
+    fn numbered_markdown() {
+        let s = "98: # Plan\n99: 7. **Never** use `a` in a very long line here\n100: \n101: | A | B |\n102: |---|--:|\n103: | `x` | 1 |\n104: \n105: ```sh\n106: # not a heading\n107: ls\n108: ```\n109: - one";
+        let want = [
+            "── markdown",
+            "98: Plan",
+            "99: 7. Never use a in a very long",
+            "       line here",
+            "100:",
+            "101: A │ B",
+            "102: ──┼──",
+            "103: x │ 1",
+            "104:",
+            "105: ┌─ sh",
+            "106: │ # not a heading",
+            "107: │ ls",
+            "108: └─",
+            "109: • one",
+        ];
+        assert_eq!(read("/a/plan.md", s, 34), want);
+        // the text can name the file itself
+        assert_eq!(rows(Mode::Plain, &format!("Read file /a/PLAN.md, lines 98-109\n{s}\n(end)"), 34)[1..15], want);
+        // a tab after the number, and only one line
+        assert_eq!(read("a.md", "     7\t**b**", 34), ["── markdown", "     7 b"]);
+        // without a name nothing is known
+        assert_eq!(rows(Mode::Plain, "1: **a**\n2: b", 34), ["1: **a**", "2: b"]);
+    }
+
+    /// Two letters behind each number, and a mark for what came and went.
+    #[test]
+    fn numbers_with_letters() {
+        let of = |s: &str| {
+            let mut f = Formatter::new(Mode::Plain, Room { w: 80, ..Room::default() });
+            f.update(s, false);
+            f.rows.iter().map(|r| (r.plain(s), r.why.name.lang, r.pieces[0].st.fg)).collect::<Vec<_>>()
+        };
+        let (red, green) = (Some(Color::Red), Some(Color::Green));
+        let v = of("src/A.java:\n 1cn|...\n 14gp|\tpublic enum Kind\n 15db|\t{\n-16--|\t\tONE\n+16ax|\t\tONE,\n+17xu|\t\tTWO\n 18jr|\t}");
+        assert!(v[1..].iter().all(|r| r.1 == "java"), "{v:?}");
+        assert_eq!(v[v.len() - 4..].iter().map(|r| r.2).collect::<Vec<_>>(), [red, green, green, Some(Color::DarkGray)]);
+        // lines that were left out do not end it
+        let v = of("[src/a.rs#A1B2]\n 7:fn a() {\n*8:    b();\n...\n 90:}\n*91:fn c() {}");
+        assert!(v.iter().filter(|r| r.0.contains([':', '.']) && !r.0.starts_with('[')).all(|r| r.1 == "rust"), "{v:?}");
+        // without a path the looks tell
+        let v = of("148yx|    if (a.startsWith('b: ')) return a.slice(5);\n149se|    const c = a === undefined;\n150mg|  }");
+        assert!(v.last().unwrap().1 == "javascript", "{v:?}");
+        // a time is no number of a line
+        assert_eq!(guess::number("08:08:19.993 started").0, 0);
+        assert_eq!((guess::number("+12:x").0, guess::number("35jj-44rk|x").0, guess::number("- 12: x").0, guess::count(" *7|x")), (4, 10, 0, Some(7)));
+    }
+
+    #[test]
+    fn messages_of_a_compiler() {
+        let s = "error[E0308]: mismatched types\n  --> src/a.rs:12:9\n   |\n12 |         let x = f(1);\n   |                 ^^^^ expected `u8`\n   |\nhelp: a proposal\n   |\n12 -         let x = f(1);\n12 +         let x = g(1);\n   |\n\nAll done.";
+        let mut f = Formatter::new(Mode::Plain, Room { w: 80, ..Room::default() });
+        f.update(s, false);
+        assert_eq!(f.rows.iter().map(|r| r.plain(s)).collect::<Vec<_>>().join("\n"), s);
+        let at = |t: &str| f.rows.iter().find(|r| r.plain(s).starts_with(t)).unwrap();
+        assert!(at("12 |").pieces.iter().any(|p| p.text(s) == "let" && p.st.fg == Some(Color::Magenta)));
+        assert_eq!((at("12 -").pieces[0].st.fg, at("12 +").pieces[0].st.fg), (Some(Color::Red), Some(Color::Green)));
+        assert_eq!((at("12 |").why.what, at("All").why.what), ("message", "plain"));
+        assert_eq!(f.rows[4].pieces[1].st.fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn what_comes_later_in_a_call() {
+        let s = "eval {\"code\": \"a = 1\\nb = [a\\n for a in c]\", \"language\": \"py\"}";
+        let mut f = Formatter::new(Mode::Call, Room::default());
+        f.update(s, false);
+        assert!(f.rows.iter().any(|r| r.why.name.lang == "python"), "{:?}", f.rows.iter().map(|r| r.why).collect::<Vec<_>>());
+        // a long path is cut at its start, and a wide sign counts as two columns
+        let s = format!("edit {{\"input\": \"[{}/the_end.rs#A1B2]\\nPUT 1:\\n+x\"}}", "long/".repeat(40));
+        f = Formatter::new(Mode::Call, Room { w: 60, ..Room::default() });
+        f.update(&s, false);
+        assert!(f.rows.iter().all(|r| r.width(&s) <= 60) && f.rows.iter().any(|r| r.plain(&s).contains("/the_end.rs")));
+        assert!(hard_wrap(&"⚠️".repeat(30), 20).iter().all(|(a, b)| "⚠️".repeat(30)[*a..*b].width() <= 20));
+    }
+
+    #[test]
+    fn numbered_code_to_the_end() {
+        let s = "1: #!/bin/sh\n2: # words that say what this is about\n3: if [ -n \"$A\" ]; then\n4: fi\n5: printf 'pictures are saved in the folder, the restart is handled by the trap\\n' \"$A\"";
+        let mut f = Formatter::new(Mode::Plain, Room { w: 60, wrap: false, ..Room::default() });
+        f.path = Some("/x/a.sh".into());
+        f.update(s, false);
+        assert_eq!((f.rows.len(), f.code_at.len()), (6, 5));
+        assert!(f.code_at.iter().all(|c| c.1));
+        // rows of a search are no file
+        assert_eq!(rows(Mode::Plain, "in a.rs\n3: some words\n9: other words", 60), ["in a.rs", "3: some words", "9: other words"]);
+    }
+
+    #[test]
+    fn json_as_fields() {
+        let s = r#"{"count":2,"more":true,"sizes":[1, 2, 3],"none":[],"items":[{"at":1,"text":"first\n\n```sh\nls\n```"},{"at":2,"names":["a","b"]}]}"#;
+        assert_eq!(Mode::of("tool", s), Mode::Json);
+        assert_eq!(
+            rows(Mode::Json, s, 60),
+            [
+                "  count: 2",
+                "  more: true",
+                "  sizes: [1, 2, 3]",
+                "  none: []",
+                "  items:",
+                "    - at: 1",
+                "      text:",
+                "      │ first",
+                "      │",
+                "      │ ┌─ sh",
+                "      │ │ ls",
+                "      │ └─ 1 line",
+                "    - at: 2",
+                "      names:",
+                "        - a",
+                "        - b",
+            ]
+        );
+        // cut off somewhere, two values, and words behind it
+        for end in 1..s.len() {
+            rows(Mode::Json, &s[..end], 20);
+        }
+        assert_eq!(rows(Mode::Json, "{\"a\": 1}\n{\"b\": 2} and more", 40), ["  a: 1", "", "  b: 2", "and more"]);
+        // a short one stays on its line, and one with line breaks as it is
+        assert_eq!(Mode::of("tool", "{\"ok\":true}"), Mode::Code("json"));
+        assert_eq!(Mode::of("tool", &format!("{{\n\"a\": \"{}\"\n}}", "x".repeat(99))), Mode::Code("json"));
+    }
+
+    #[test]
+    fn diffs_between_other_lines() {
+        let f = "```";
+        let d = format!(
+            "ab12  x.md\ndiff --git a/x.md b/x.md\nindex 1..2 100644\n--- a/x.md\n+++ b/x.md\n@@ -1,4 +1,6 @@\n old\n {f}\n \n-`a` goes\n+`b` comes and is a long line of words\n+{f}sh\n+ls\ndone"
+        );
+        let want = [
+            "ab12  x.md",
+            "── diff",
+            "diff --git a/x.md b/x.md",
+            "index 1..2 100644",
+            "--- a/x.md",
+            "+++ b/x.md",
+            "@@ -1,4 +1,6 @@",
+            " old",
+            " ```",
+            "",
+            "-`a` goes",
+            "+`b` comes and is a",
+            "long line of words",
+            "+```sh",
+            "+ls",
+            "done",
+        ];
+        for mode in [Mode::Plain, Mode::Markdown] {
+            assert_eq!(rows(mode, &d, 24), want);
+        }
+        // long lines of a text are wrapped, those of code slide
+        let wide = |s: &str| {
+            let mut f = Formatter::new(Mode::of("tool", s), Room { w: 24, wrap: false, ..Room::default() });
+            f.update(s, false);
+            f.rows.iter().filter(|r| r.width(s) > 24).count()
+        };
+        assert_eq!((wide(&d), wide(&d.replace(".md", ".rs"))), (0, 1));
+        let svn = "Index: a.c\n=======\n--- a.c\n+++ a.c\n@@ -1 +1 @@\n-a\n+b\nend";
+        assert_eq!(rows(Mode::Plain, svn, 40)[..3], ["── diff", "Index: a.c", "======="]);
+        assert_eq!(rows(Mode::Markdown, "--- a\nb", 40).len(), 2);
+    }
+
+    #[test]
+    fn what_a_search_finds() {
+        let s = "Found 3 matches\n/a/x.py:\n  Line 8: import os\n\n  Line 15:     return \"a\"\n\n/a/R.md:\n  Line 3: run `x` **now**";
+        let want = ["Found 3 matches", "/a/x.py:", "  Line 8: import os", "", "  Line 15:     return \"a\"", "", "/a/R.md:", "  Line 3: run x now"];
+        assert_eq!(rows(Mode::Plain, s, 60), want);
+        let mut f = Formatter::new(Mode::Plain, Room::default());
+        f.update(s, false);
+        assert_eq!(f.code_at.iter().map(|c| c.1).collect::<Vec<_>>(), [true, true]);
+        // lines around a hit
+        let s = "here:\n105-fi\n106-\n107:# a comment of some words\n108-if [ -e a ]; then\n--\n120-ls -l\nso it is";
+        let got = rows(Mode::Plain, s, 24);
+        assert_eq!(got[..6], ["here:", "── bash (detected)", "105-fi", "106-", "107:# a comment of some", "    words"]);
+        assert_eq!(got[6..], ["108-if [ -e a ]; then", "--", "120-ls -l", "so it is"]);
+        assert_eq!(rows(Mode::Plain, "2026-12-31 a\n2026-12-31 b", 40).len(), 2);
+        assert_eq!(read("/x/a.txt", "1: ls -l /tmp\n2: cat /x", 40), ["1: ls -l /tmp", "2: cat /x"]);
+    }
+
+    #[test]
+    fn a_script_is_one_block() {
+        let s = "Have fun!\n#!/bin/bash\nset -e\nok() { ls | grep -q x; }\nif [ -e a ]; then\n  event \"now it is done\"\n  exit 1\nfi\npkill -x server || true\n\ncase $a in\n  b) c ;;\nesac";
+        let got = rows(Mode::Plain, s, 60);
+        assert_eq!(got.iter().filter(|l| l.contains("detected")).count(), 1, "{got:?}");
+        assert_eq!(got[1], "── bash (detected)");
+    }
+
+    #[test]
+    fn texts_in_fields() {
+        let md = "write {\"path\": \"/x/a.md\", \"content\": \"# Plan\\n\\n- use `x`\\n\\n```sh\\nls\\n```\"}";
+        let want = ["write", "  path: /x/a.md", "  content:", "  │ Plan", "  │", "  │ • use x", "  │", "  │ ┌─ sh", "  │ │ ls", "  │ └─ 1 line"];
+        assert_eq!(rows(Mode::Call, md, 60), want);
+        // other files are shown as they are
+        assert_eq!(rows(Mode::Call, &md.replace(".md", ".txt"), 60)[3], "  │ # Plan");
+        // a list of texts, and JSON in a text
+        let inner =
+            serde_json::json!({"tool": "run", "input": {"code": "a = 1;\nb = f(a);\nreturn b;"}, "more": "words that make it long enough to be worth it"})
+                .to_string();
+        let s = serde_json::json!({"items": ["one\ntwo", format!("call: {inner}"), "x"]}).to_string();
+        let want = [
+            "  items:",
+            "    - │ one",
+            "      │ two",
+            "    - call:",
+            "      input:",
+            "        code:",
+            "        │ a = 1;",
+            "        │ b = f(a);",
+            "        │ return b;",
+            "      more: words that make it long enough to be",
+            "        worth it",
+            "      tool: run",
+            "    - x",
+        ];
+        assert_eq!(rows(Mode::Json, &s, 54), want);
+        for s in [md, &format!("f {s}")] {
+            for n in (0..=s.len()).filter(|&n| s.is_char_boundary(n)) {
+                let mut f = Formatter::new(Mode::Call, Room { w: 40, ..Room::default() });
+                f.update(&s[..n], true);
+                assert!(f.rows.windows(2).all(|r| r[0].at <= r[1].at), "{}", &s[..n]);
+            }
+        }
+    }
+
+    #[test]
+    fn sentences_in_a_block_wrap() {
+        let slides = |s: &str| {
+            let mut f = Formatter::new(Mode::Markdown, Room { w: 30, wrap: false, ..Room::default() });
+            f.update(&format!("```\n{s}\n```"), false);
+            f.rows.iter().any(|r| r.slides.is_some())
+        };
+        assert!(!slides("- Backup: the source and the copy on the other PC are the same, `a.sh` too."));
+        assert!(!slides("**Verdict: PASS for the order of the steps, with two corrections.**"));
+        assert!(slides("$ rsync -av --delete --exclude target/ /home/me/src/ host:/srv/src/ --dry-run -v"));
+        assert!(slides("name      size      used      free      mounted on      what it is for"));
+        assert!(slides("2026-12-31 12:00:01 INFO 0x3f8a slot=3 n_ctx=8192 n_past=12 tps=93.4 ok"));
+    }
+
+    #[test]
+    fn a_line_break_at_the_end_is_no_line() {
+        let s = "edit {\"path\":\"x\",\"oldString\":\"a\\n\",\"newString\":\"b\\n\"}";
+        assert_eq!(rows(Mode::Call, s, 40), ["edit", "  path: x", "     -│a", "     +│b"]);
+    }
+
+    #[test]
+    fn a_shell_is_no_math() {
+        for s in [
+            "for i in $(seq 60); do [ -f \"$d/events\" ] && [ \"$(wc -l <$d/events)\" -gt \"$n\" ]; done",
+            "echo \"$a\" \"$b\"; tail -n +$((n+1)) $d/events; echo \"exit $?\"",
+            "PATH=$HOME/bin:$PATH ${A:-$B} $1$2 $a-$b",
+        ] {
+            assert_eq!(rows(Mode::Markdown, &format!("It ran this: {s}"), 200), [format!("It ran this: {s}")]);
+        }
+        assert_eq!(md("so $x^2$, ($a+b$) and $n$-th"), ["so x², (a+b) and n-th"]);
+    }
+
+    #[test]
+    fn code_that_grows_has_its_head_first() {
+        let s = "Now call it:\n\nconst k = Object.keys(tools).find(n=>n.startsWith(\"a-\"));\nif (!k) return \"MISSING\";\nconst t3=tools[k];\n";
+        let mut f = Formatter::new(Mode::Markdown, Room::default());
+        for end in 1..=s.len() {
+            f.update(&s[..end], true);
+        }
+        let v: Vec<String> = f.rows.iter().map(|r| r.line(s, usize::MAX, Style::new(), 0).to_string()).collect();
+        assert!(v[2].contains("javascript") && v[3].starts_with("const k"), "{v:#?}");
+    }
+
+    #[test]
+    fn a_block_without_a_name() {
+        let s = "This is used by a/run.sh, and others could call it from there as well:\n\n```\ndef f(path):\n  for x in path:\n    if not x: error\n";
+        let mut f = Formatter::new(Mode::Markdown, Room::default());
+        for end in 1..=s.len() {
+            f.update(&s[..end], true);
+        }
+        let v: Vec<String> = f.rows.iter().map(|r| r.line(s, usize::MAX, Style::new(), 0).to_string()).collect();
+        assert_eq!(v[2], "┌─ python (detected)", "{v:#?}");
+        assert_eq!(md("In `a/run.ts`:\n```\nlet x = 1\n```")[1], "┌─ typescript (detected)");
+    }
+
+    #[test]
+    fn long_paths_break_at_a_slash() {
+        let w = |l: &str, n| wrap(l, n).into_iter().map(|(a, b)| l[a..b].to_string()).collect::<Vec<_>>();
+        assert_eq!(w("/home/me/code/make-a-table.sh x", 20), ["/home/me/code/", "make-a-table.sh x"]);
+        assert_eq!(w("see /home/me/code/make-a-table.sh", 20), ["see ", "/home/me/code/", "make-a-table.sh"]);
+        // a slash far at the left would waste the row
+        assert_eq!(w("/a/0123456789012345678901234", 20), ["/a/01234567890123456", "78901234"]);
+    }
+
     #[test]
     fn blocks() {
         assert_eq!(
@@ -1856,7 +3102,7 @@ mod tests {
         }
         assert_eq!(
             rows(Mode::Call, "<function=f>\n<parameter=l>\n[{\"a\": 1}]\n</parameter>\n<parameter=s>\na < b\n\nc\n</parameter>", 60),
-            ["f", "  l:", "  -", "    a: 1", "  s:", "  │ a < b", "  │", "  │ c"]
+            ["f", "  l:", "  - a: 1", "  s:", "  │ a < b", "  │", "  │ c"]
         );
         // no call at all
         for s in ["a < b", "<", "</", "<b>x</b>", "<function>", "<arg_key>", "x y<arg_key>k</arg_key>", "<｜｜>", "<function=>"] {
@@ -1939,6 +3185,7 @@ mod tests {
         let of = |s: &str, m| code_blocks(s, m).into_iter().map(|c| c.text).collect::<Vec<_>>();
         let s = "Do:\n```sh\nls\n\n  pwd\n```\nand\n- so\n  ```py\n  x = 1\n  ```\n";
         assert_eq!(of(s, Mode::Markdown), ["ls\n\n  pwd", "x = 1"]);
+        assert_eq!(of("{\"a\": [1, 2]}", Mode::Json), ["{\"a\": [1, 2]}"]);
         let c = &code_blocks(s, Mode::Markdown)[0];
         assert_eq!(&s[c.a..c.b], "ls\n\n  pwd");
         assert_eq!(of("sh {\"command\": \"echo \\\"a\\\"\", \"n\": \"x\"}\nsh {\"cmd\": \"b\\nc\"}", Mode::Call), ["echo \"a\"", "b\nc"]);
@@ -1984,8 +3231,7 @@ mod tests {
                 "  n: 3",
                 "  l:",
                 "    - 1",
-                "    -",
-                "      k: []",
+                "    - k: []",
                 "ls",
                 "  cmd: ls -l"
             ]
@@ -2160,8 +3406,56 @@ mod tests {
     #[test]
     fn hostile_text() {
         let bits = [
-            "*", "**", "_", "`", "```", "\n", "|", "|-|\n", "$", "$$", "\\", "[", "](", ")", "<", ">", "é", "日", " ", "a", "# ", "- ", "1. ", "{", "}", "\"",
-            ":", ",", "\\u", "d83d", "~~", "\t", "&lt;", "http://", "\\begin{", "\\frac",
+            "*",
+            "**",
+            "_",
+            "`",
+            "```",
+            "\n",
+            "|",
+            "|-|\n",
+            "$",
+            "$$",
+            "\\",
+            "[",
+            "](",
+            ")",
+            "<",
+            ">",
+            "é",
+            "日",
+            " ",
+            "a",
+            "# ",
+            "- ",
+            "1. ",
+            "{",
+            "}",
+            "\"",
+            ":",
+            ",",
+            "\\u",
+            "d83d",
+            "~~",
+            "\t",
+            "&lt;",
+            "http://",
+            "\\begin{",
+            "\\frac",
+            "\n12ab|",
+            "\n+13:",
+            "\n*14:x",
+            "\n -15--|",
+            "[a.rs#A1B2]\n",
+            "--> a.rs:1:2\n",
+            "\n   |  ^",
+            "\n16 | let x;",
+            "...\n",
+            "§a.rs\\n",
+            "≔1ab..2\\n",
+            "»3\\n",
+            "\u{fe0f}",
+            " * a b\n",
         ];
         let mut seed = 3u32;
         for n in 0..6000 {
@@ -2171,7 +3465,7 @@ mod tests {
                     bits[(seed >> 9) as usize % bits.len()]
                 })
                 .collect();
-            for mode in [Mode::Markdown, Mode::Call, Mode::Code("json")] {
+            for mode in [Mode::Markdown, Mode::Plain, Mode::Call, Mode::Json, Mode::Code("json")] {
                 let mut f = Formatter::new(mode, Room { w: 1 + n % 23, ..Room::default() });
                 let half = (0..=s.len() / 2).rev().find(|&i| s.is_char_boundary(i)).unwrap();
                 f.update(&s[..half], true);

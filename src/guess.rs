@@ -31,21 +31,65 @@ const COMMANDS: &[&str] = &[
     "dnf", "adb", "gradle", "systemctl", "kubectl", "node", "go", "rustup", "uv", "conda", "export", "set", "nix", "ninja", "gcc", "clang", "llama-server", "llama-cli",
 ];
 
+/// The number before a line of a file: bytes up to the digits and behind all of it, and the number.
+/// Agents write `12:`, `12|`, ` *12:` for a hit, `+12ab|` and `-12--|` in a change.
+fn numbering(s: &str) -> Option<(usize, usize, usize)> {
+    let lead = s.len() - s.trim_start().len();
+    let sign = s[lead..].starts_with(['*', '>', '+', '-']) as usize;
+    let from = lead + sign;
+    let digits = |r: &str| r.bytes().take_while(u8::is_ascii_digit).count();
+    let n = digits(&s[from..]);
+    if !(1..=7).contains(&n) {
+        return None;
+    }
+    let value = s[from..from + n].parse().ok()?;
+    let r = &s[from + n..];
+    // two letters that stand for what is in the line
+    let anchor = |r: &str| r.len() > 1 && (r.as_bytes()[..2].iter().all(u8::is_ascii_lowercase) || r.starts_with("--"));
+    if anchor(r) {
+        let mut end = 2;
+        // `35ab-44cd|`: lines that were folded
+        if let Some(t) = r[2..].strip_prefix('-')
+            && digits(t) > 0
+            && anchor(&t[digits(t)..])
+        {
+            end += 1 + digits(t) + 2;
+        }
+        return r[end..].starts_with('|').then_some((from, from + n + end + 1, value));
+    }
+    // an older form: `12#VK:`
+    if let Some(t) = r.strip_prefix('#')
+        && t.len() > 2
+        && t.as_bytes()[..2].iter().all(u8::is_ascii_uppercase)
+        && t[2..].starts_with(['|', ':'])
+    {
+        return Some((from, from + n + 4, value));
+    }
+    let seps: &[&str] = if sign > 0 { &[":", "|"] } else { &[":", "|", "→", "\t", " |", " │", "│"] };
+    let sep = seps.iter().find(|x| r.starts_with(**x))?;
+    // a time of day
+    let b = r.as_bytes();
+    if n < 3
+        && b.len() > 3
+        && b[0] == b':'
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && (b[3] == b':' || b[3] == b' ' && sign == 0 && n == 2 && value < 24)
+    {
+        return None;
+    }
+    Some((from, from + n + sep.len(), value))
+}
+
 /// What stands before the code in listings: `12:`, `12|`, `src/a.rs:12:`. With the language that
 /// the path tells.
 pub fn number(s: &str) -> (usize, Option<&'static Lang>) {
+    if let Some(n) = numbering(s) {
+        return (n.1, None);
+    }
     let lead = s.len() - s.trim_start().len();
     let r = &s[lead..];
     let digits = |r: &str| r.bytes().take_while(u8::is_ascii_digit).count();
-    let n = digits(r);
-    if (1..=7).contains(&n) {
-        for sep in [":", "|", "→", "\t", " |", " │", "│"] {
-            if r[n..].starts_with(sep) {
-                return (lead + n + sep.len(), None);
-            }
-        }
-        return (0, None);
-    }
     let path = r.split(':').next().unwrap_or("");
     if path.len() < r.len() && path.contains('.') && !path.contains(' ') && !path.contains("//") {
         let n = digits(&r[path.len() + 1..]);
@@ -55,6 +99,30 @@ pub fn number(s: &str) -> (usize, Option<&'static Lang>) {
         }
     }
     (0, None)
+}
+
+/// The number before a line of a file, as in `12: text`.
+pub fn count(s: &str) -> Option<usize> {
+    numbering(s).map(|n| n.2)
+}
+
+/// '+' or '-' before the number: the line came or went.
+pub fn sign(s: &str) -> Option<char> {
+    numbering(s).and_then(|n| s[..n.0].chars().next_back()).filter(|c| ['+', '-'].contains(c))
+}
+
+/// What `git diff --stat` prints: ` src/a.rs | 12 ++--`, `2 files changed, 3 insertions(+)`.
+fn is_change_count(t: &str) -> bool {
+    let bar = t.rsplit_once(" | ").is_some_and(|(_, r)| {
+        let r = r.trim_start();
+        let rest = r.trim_start_matches(|c: char| c.is_ascii_digit());
+        rest.len() < r.len() && rest.trim().bytes().all(|c| b"+-".contains(&c)) || r.starts_with("Bin ")
+    });
+    bar || t.contains(" changed, ") && t.ends_with("(+)") | t.ends_with("(-)")
+}
+
+fn first_word(t: &str) -> &str {
+    t.split(' ').next().unwrap_or("")
 }
 
 pub fn line(s: &str) -> Looks {
@@ -67,6 +135,45 @@ pub fn line(s: &str) -> Looks {
     }
     let b = t.as_bytes();
     let indent = s.len() - s.trim_start().len();
+    if is_asm(t) {
+        return SureCode;
+    }
+    // what programs write before a line of a log or of a list of files, a link, a place in a program
+    let time = b.len() > 9 && (b[4] == b'-' && b[7] == b'-' && b[..4].iter().all(u8::is_ascii_digit) || b[0] == b'[' && b[3] == b':' && b[6] == b':');
+    if time
+        || b.len() > 10 && b"-dlcbps".contains(&b[0]) && b[1..10].iter().all(|c| b"rwxsStT-".contains(c)) && b[1..10].contains(&b'r')
+        || t.starts_with("==") && t.ends_with("==")
+        || t.starts_with("--> ")
+        || is_change_count(t)
+        || ["B)", "lines)", "bytes)", "%)"]
+            .iter()
+            .any(|e| t.strip_suffix(e).is_some_and(|t| t.trim_end().ends_with(|c: char| c.is_ascii_digit() || "KMG ".contains(c))))
+        || t.starts_with("at ") && t.ends_with(')') && t.contains(" (")
+    {
+        return Unclear;
+    }
+    // `[src/a.rs#A1B2]`: the head of a file
+    if t.starts_with('[') && t.ends_with(']') && t.contains('#') && !t.contains([' ', '"', '(']) && t.len() > 3 && t.as_bytes()[1] != b'#' {
+        return Prose;
+    }
+    // `public final class Name`, with its { on the next line
+    let words_of = t.split_whitespace().take(5).collect::<Vec<_>>();
+    if ["public", "private", "protected", "abstract", "final", "static", "sealed", "open", "data"].contains(&words_of[0])
+        && words_of.iter().any(|w| ["class", "interface", "enum", "record", "@interface"].contains(w))
+        && !t.ends_with(['.', ':', '?'])
+    {
+        return SureCode;
+    }
+    if t.starts_with("|| ") || t.starts_with("&& ") || t.starts_with("Self {") || t == "default:" {
+        return Code;
+    }
+    if t.starts_with('[') && t.contains("](") && !t.ends_with([';', '{']) || t.starts_with(['•', '●', '◦', '▸', '▪', '☑', '☐', '✓', '✅', '❌'])
+    {
+        return Prose;
+    }
+    if ["\"\"\"", "'''"].iter().any(|q| t.starts_with(q)) {
+        return Code;
+    }
     // marks of Markdown
     if ["- ", "* ", "+ ", "> ", "|", "![", "[!", "**"].iter().any(|m| t.starts_with(m)) {
         return if t.ends_with([';', '{']) && !t.contains("**") { Code } else { Prose };
@@ -89,6 +196,18 @@ pub fn line(s: &str) -> Looks {
     }
     if ["//", "/*", "*/", "@@ ", "$ ", ">>> ", "<?"].iter().any(|m| t.starts_with(m)) {
         return SureCode;
+    }
+    // the shell
+    let block = ["if ", "elif ", "while ", "for ", "until "].iter().any(|k| t.starts_with(k));
+    if block && (t.ends_with("; then") || t.ends_with("; do") || t.ends_with("; fi") || t.ends_with("; done") || t.contains("; then ") || t.contains("; do "))
+        || t.ends_with(";;")
+        || t.starts_with("trap ") && t.ends_with(" EXIT")
+        || first_word(t).ends_with("()") && t.ends_with(['{', '}'])
+    {
+        return SureCode;
+    }
+    if ["fi", "done", "esac", "then", "do"].contains(&t) || (t.contains(" || ") || t.contains(" && ")) && !t.contains('`') && !t.ends_with(['.', ':', '?']) {
+        return Code;
     }
     if ["}", "{", "};", ");", "})", "});", "},", "),", "]", "],", "[", "(", ")", "} else {", "end", "...", "else:", "try:"].contains(&t) {
         return Code;
@@ -199,7 +318,9 @@ pub fn share(text: &str) -> Option<f64> {
 }
 
 /// Does unmarked code begin with the first line of `text`? None: what follows has to tell.
-pub fn begins(text: &str) -> Option<bool> {
+/// `growing`: half a line at the end says nothing yet.
+pub fn begins(text: &str, growing: bool) -> Option<bool> {
+    let text = if growing && !text.ends_with('\n') { &text[..text.rfind('\n')?] } else { text };
     let (mut code, mut sure) = (0, 0);
     let mut lines = text.split('\n');
     for (i, l) in lines.by_ref().take(12).enumerate() {
@@ -218,87 +339,290 @@ pub fn begins(text: &str) -> Option<bool> {
     if lines.next().is_some() { Some(false) } else { None }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum At {
+    Start,
+    End,
+    /// anywhere, each pattern once in a line
+    In,
+}
+
+/// What speaks for a language in one line. A second table would not be more right, only longer:
+/// `known_pieces` measures it.
+#[rustfmt::skip]
+const SIGNS: &[(&str, i32, At, &[&str])] = &[
+    ("rust", 4, At::Start, &["fn ", "pub fn", "pub(crate)", "pub(super)", "pub async fn", "pub const ", "pub static ", "pub mod ", "pub use ", "pub type ", "pub trait ", "pub enum ",
+        "pub struct", "impl ", "impl<", "let mut ", "#[", "#![", "use crate", "use std", "use super", "mod ", "unsafe ", "if let ", "while let ", "Some(", "Ok(", "Err(", "None =>", "_ =>"]),
+    ("rust", 2, At::Start, &["match ", "use ", "///", "//!", "} else if let ", "pub ", "where", ".map(|", ".filter(|", "trait "]),
+    ("rust", 2, At::In, &["&mut ", "&self", "println!(", "format!(", "vec![", "assert!(", "assert_eq!(", "panic!(", "matches!(", ".unwrap()", ".unwrap_or", ".expect(\"", ".clone()", ".iter()",
+        ".into()", ".to_string()", ".as_ref()", ".as_str()", ".borrow", "Some(", "&str", "Vec<", "Option<", "Result<", "Box<", "Arc<", "Rc<", "&'", "|x|", "(|", "&dyn ", "dyn ", "..=", "Self::",
+        "Self {", " as usize", " as u32", " as i32", " as u8", " as f32", " as f64", ": u8", ": u16", ": u32", ": u64", ": i32", ": i64", ": f32", ": f64", ": usize", ": bool,", ": String,", "String::from",
+        "&& self.", "(self.", "::new(", "::default()", "if let ", " ref "]),
+    ("python", 4, At::Start, &["def ", "elif ", "except ", "except:", "async def ", "#!/usr/bin/env python", "#!/usr/bin/python", "\"\"\"", "if __name__", "with open("]),
+    ("python", 2, At::Start, &["print(", "@", "raise ", "assert ", "yield ", "lambda ", "pass", "from ", "for "]),
+    ("python", 2, At::In, &["self.", " None", "=None", "True", "False", " not in ", " is not ", "__", "print(f", " in range(", " in enumerate(", "lambda ", "len(", "os.path", ".append(", ".join(", "f\"", "f'", "np.",
+        " for x in", " if not ", "struct.unpack", ".items()", "isinstance(", "**", "r'", "b'"]),
+    ("cpp", 4, At::Start, &["#include", "#define", "#ifdef", "#ifndef", "#if ", "#endif", "#pragma", "#undef", "#else", "typedef ", "template<", "template <", "namespace ", "LLAMA_API", "for (int ", "for (auto", "for (size_t",
+        "struct ", "union ", "std::", "u32 ", "s32 ", "u16 ", "s16 ", "u8 ", "s8 ", "f32 "]),
+    ("cpp", 2, At::Start, &["extern ", "static ", "int ", "void ", "char ", "float ", "double ", "unsigned ", "auto ", "size_t ", "uint", "inline ", "goto ", "const char", "for (uint", "for (const "]),
+    ("cpp", 1, At::Start, &["for (", "if (", "else", "case ", "} else"]),
+    ("cpp", 2, At::In, &["std::", "size_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint", "nullptr", "NULL", "const char", "const auto", "(void)", "(u32)", "(s32)", "(int)", "(float)", "(char", "(u8", "(s16", "(s32 *", "sizeof(",
+        "printf(", "u32 ", "s32 ", "u16 ", "s16 ", "f32 ", "void *", "char *", "int *", "unsigned ", "static_cast<", "&&"]),
+    ("cpp", 1, At::In, &["->", "void ", "int ", "::", "bool ", "float "]),
+    ("javascript", 3, At::Start, &["const ", "function ", "export ", "import {", "import * as", "async function", "await ", "describe(", "it(", "test(", "expect(", "module.exports", "} catch {", "} catch (e", "#!/usr/bin/env node", "//#region"]),
+    ("javascript", 1, At::Start, &["let ", "var ", "return ", "if (", "} else ", "})", "},"]),
+    ("javascript", 3, At::In, &["===", "!==", "console.", "await ", "require(", "undefined", "document.", "window.", "JSON.", ") => ", "() =>", "Object.", "typeof ", "process.", "Math.", " ?? ", "function(", "function ("]),
+    ("javascript", 1, At::In, &["=> ", "?.", "null", "new ", "`", ".length", "async "]),
+    ("typescript", 4, At::In, &["Promise<", "?: string", "?: number", "?: boolean", ": string,", ": string;", ": string |", ": string)", ": string =", ": number,", ": number;", ": number)", ": boolean;", ": boolean,", ": boolean)", "readonly ",
+        " as const", ": unknown", "Record<string", ": any", "import type ", "export interface", "export type", "| null;", "| undefined"]),
+    ("typescript", 2, At::Start, &["interface ", "type ", "export ", "readonly ", "| \"", "| '"]),
+    ("go", 4, At::Start, &["func (", "defer ", "import (", "go func", "if err ", "if err :=", "return err", "t.Fatal", "t.Error", "t.Run("]),
+    ("go", 2, At::Start, &["func ", "package ", "type ", "case "]),
+    ("go", 4, At::In, &[" := ", "err != nil", "fmt.", "chan ", "[]byte", "[]string", "interface{}", "map[string]", " nil {", "%v", ") error"]),
+    ("go", 1, At::In, &["nil", "func("]),
+    ("bash", 1, At::In, &[" --", " && ", "$(", "${", " | ", "\"$", "2>", "$1"]),
+    ("bash", 4, At::End, &["; then", "; do", "; fi", ";;", "; done"]),
+    ("bash", 4, At::Start, &["#!/bin", "#!/usr/bin/env bash", "$ ", "set -e", "if [", "[[ ", "[ ", "elif ["]),
+    ("java", 4, At::Start, &["public ", "private ", "protected ", "@Override", "@Inject", "@Nullable", "@Test", "@Getter", "@Slf4j", "import java", "import com.", "import net.", "import org.", "import static ", "final ", "static final"]),
+    ("java", 2, At::Start, &["package ", "boolean ", "String ", "List<", "Map<", "Set<", "int ", "long ", "throw new ", "return new "]),
+    ("java", 1, At::Start, &["for (", "if (", "else", "case "]),
+    ("java", 3, At::In, &["System.out", "ArrayList<", "HashMap<", "Arrays.", "List.of(", "Collections.", ".equals(", ".stream()", ".builder()", ".build()", "ID.", "Integer.", "Optional<", " throws ", " instanceof ", " implements ", " extends ", "@Override", ".class", "log.debug(",
+        "boolean ", "public "]),
+    ("java", 1, At::In, &["new ", "String ", "null", ".get(", ".add(", "this."]),
+    ("kotlin", 5, At::Start, &["fun ", "val ", "private fun", "private val", "private var", "override fun", "internal ", "data class", "companion object", "suspend ", "private const val", "const val", "sealed ", "lateinit ", "override val", "import android", "import kotlin", "when ("]),
+    ("kotlin", 2, At::Start, &["var ", "object ", "enum class", "is ", "private ", "class "]),
+    ("kotlin", 3, At::In, &["fun ", "val ", "?.", "?:", " it.", "{ it", "(it)", "listOf(", "mapOf(", "mutableListOf", "mutableMapOf", "emptyList", ": Int", ": String", ": Boolean", ": Long", ".let {", ".apply {", "!!", " by lazy", " until ", ".isEmpty()"]),
+    ("swift", 5, At::Start, &["guard ", "extension ", "@State", "@objc", "@available", "@MainActor", "@Environment", "@Test func", "import Foundation", "import SwiftUI", "import UIKit", "import XCTest", "import Testing", "public func", "private func",
+        "static func", "override func", "mutating ", "init(", "#expect(", "public var", "private var", "private let", "static let", "public init", "public struct", "nonisolated", "case ."]),
+    ("swift", 2, At::Start, &["func ", "let ", "var ", "struct ", "if let ", "enum ", "protocol ", "@"]),
+    ("swift", 3, At::In, &["func ", ": String", ": Int", ": Bool", ": Double", ": some View", " -> Bool", " -> String", "XCTAssert", "guard let", "if let ", "try await", "\\(", "= .", " throws", ": [String", "String?"]),
+    ("swift", 2, At::In, &["(.", "nil", " in "]),
+    ("swift", 2, At::End, &[" in"]),
+    ("sql", 4, At::Start, &["SELECT ", "INSERT ", "UPDATE ", "CREATE TABLE", "CREATE INDEX", "ALTER ", "WHERE ", "FROM ", "select ", "GROUP BY", "ORDER BY", "LEFT JOIN", "JOIN ", "DELETE FROM", "DROP "]),
+    ("diff", 9, At::Start, &["@@ ", "diff --git", "+++ ", "--- a/"]),
+    ("lean", 5, At::Start, &["theorem ", "lemma ", "example ", "import Mathlib", "inductive ", "instance ", "namespace ", "rw [", "simp ", "simp_", "intro ", "exact ", "refine ", "obtain ", "rcases ", "noncomputable ", "calc", "induction ", "#eval", "/--"]),
+    ("lean", 4, At::In, &[":= by", " ∀ ", " ∃ ", "∈", "→", "←", "↔", "⟨", " : ℕ", "Fin ", " := fun ", "⊢"]),
+    ("lean", 1, At::Start, &["def ", "· ", "have "]),
+    ("lua", 4, At::In, &["local function", " ~= ", "elseif ", "ipairs(", "pairs("]),
+    ("lua", 2, At::Start, &["local ", "end", "--"]),
+    ("gradle", 5, At::Start, &["implementation ", "implementation(", "testImplementation", "plugins {", "dependencies {", "repositories {", "mavenCentral()", "sourceCompatibility", "compileOnly", "annotationProcessor", "id '", "id(\"", "android {", "minSdk", "apply plugin", "tasks."]),
+    ("asm", 5, At::Start, &["glabel ", "addiu ", "jal ", "jr ", ".section", ".globl", ".global", ".text", "lui ", "sw ", "lw ", "mov ", "push ", "nop", "stp ", "ldp ", "ldr ", "bl ", "call ", "endlabel "]),
+    ("cmake", 5, At::Start, &["cmake_minimum", "project(", "add_executable", "add_library", "target_", "find_package", "endif()", "endif ()", "set(CMAKE", "message(", "option(", "include(", "set_target", "elseif(", "set(", "set_property", "if(", "endforeach(", "foreach(", "list(", "string(", "endfunction(", "check_", "cmake_", "macro(", "endmacro("]),
+    ("dockerfile", 5, At::Start, &["FROM ", "RUN ", "COPY ", "WORKDIR ", "ENTRYPOINT ", "CMD [", "EXPOSE "]),
+];
+
+/// The languages that end their lines with `;`, always or nearly so.
+const SEMICOLONS: &[&str] = &["rust", "cpp", "java", "javascript", "typescript", "css", "sql"];
+
+/// `8bdc60: a9014ff4  stp x20, x19, [sp]`, `/* D15D4 150D15D4 00003025 */  or $a2, $zero`
+fn is_asm(t: &str) -> bool {
+    let hex = |s: &str| s.len() == 8 && s.bytes().all(|c| c.is_ascii_hexdigit());
+    if let Some((a, b)) = t.strip_prefix("/*").and_then(|t| t.split_once("*/")) {
+        return a.split_whitespace().count() > 1
+            && a.split_whitespace().all(|w| w.len() > 3 && w.bytes().all(|c| c.is_ascii_hexdigit()))
+            && !b.trim().is_empty();
+    }
+    // the number before it may be gone already
+    let t = t.split_once(':').filter(|x| !x.0.is_empty() && x.0.bytes().all(|c| c.is_ascii_hexdigit())).map_or(t, |x| x.1.trim_start());
+    let mut w = t.split_whitespace();
+    w.next().is_some_and(hex)
+        && w.next().is_some_and(|w| w.len() < 9 && w.starts_with(|c: char| c.is_ascii_lowercase()) && w.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.'))
+}
+
+/// `name: value`, `name = value`: the name and what parts them.
+fn setting(t: &str) -> Option<(&str, char, &str)> {
+    let n = t.find([':', '='])?;
+    let (k, v) = (t[..n].trim_end(), t[n + 1..].trim());
+    let ok = !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || "_-.\"".contains(c)) && !v.starts_with([':', '=']);
+    ok.then(|| (k, t[n..].chars().next().unwrap(), v))
+}
+
 /// The language of a piece of code. None if it hardly looks like code.
 pub fn lang(text: &str) -> Option<Named> {
-    let mut n: [(&str, i32); 13] = ["rust", "python", "cpp", "javascript", "go", "bash", "json", "html", "sql", "java", "yaml", "diff", "lean"].map(|l| (l, 0));
-    let mut add = |l: &str, p: i32| n.iter_mut().filter(|x| x.0 == l).for_each(|x| x.1 += p);
-    let mut looks = 0;
+    let mut n: Vec<(&str, i32)> = vec![];
+    let mut add = |l: &'static str, p: i32| match n.iter_mut().find(|x| x.0 == l) {
+        Some(x) => x.1 += p,
+        None => n.push((l, p)),
+    };
+    let (mut looks, mut all, mut ends, mut mapped) = (0, 0, 0, 0);
+    // a text or a comment over several lines
+    let mut within: Option<&str> = None;
     for l in text.lines().filter(|l| !l.trim().is_empty()).take(80) {
         let l = &l[number(l).0..];
         let t = l.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(end) = within {
+            within = within.filter(|_| !t.contains(end));
+            continue;
+        }
+        if all == 0
+            && let Some(p) = t.strip_prefix("#!").and_then(|p| p.rsplit('/').next())
+            && let Some(l) =
+                code::named(p.trim_start_matches("env ").split(' ').next().unwrap_or("").trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
+        {
+            return Some(l);
+        }
         let is = line(l);
         // here the code ends, and what follows may be in another language
-        if t.starts_with("```") || is == Prose && looks > 0 && !l.starts_with([' ', '\t']) {
+        if t.starts_with("```") || is == Prose && looks > 0 && !l.starts_with([' ', '\t']) && !t.starts_with(['*', '|', '-', '+', '"']) {
             break;
         }
+        all += 1;
         looks += matches!(is, Code | SureCode) as i32;
+        for (open, end) in [("\"\"\"", "\"\"\""), ("'''", "'''"), ("/*", "*/")] {
+            if t.starts_with(open) && !t[open.len()..].contains(end) {
+                within = Some(end);
+            }
+        }
+        // comments say nothing about the language, apart from their marks
+        let comment =
+            t.starts_with("//") && !t.starts_with("///") && !t.starts_with("//!") || t.starts_with("* ") || t.starts_with("/*") && !is_asm(t) || t == "*/";
+        if t.starts_with("* @") {
+            add("java", 1);
+        }
+        if comment {
+            continue;
+        }
+        ends += t.ends_with(';') as i32;
+        for (l, p, at, v) in SIGNS {
+            let n = match at {
+                At::Start => v.iter().any(|x| t.starts_with(x)) as i32,
+                At::End => v.iter().any(|x| t.ends_with(x)) as i32,
+                At::In => v.iter().filter(|x| t.contains(**x)).count().min(3) as i32,
+            };
+            if n > 0 {
+                add(l, p * n);
+            }
+        }
         let starts = |v: &[&str]| v.iter().any(|x| t.starts_with(x));
-        let has = |v: &[&str]| v.iter().filter(|x| t.contains(**x)).count() as i32;
-        if starts(&["fn ", "pub fn", "pub(crate)", "impl ", "impl<", "let mut ", "#[", "pub struct", "use crate", "use std", "mod "]) {
+        if t.ends_with(':') && starts(&["if ", "for ", "while ", "else", "try", "def ", "with ", "class ", "finally"]) && !t.contains("default") {
+            add("python", 4);
+        }
+        if starts(&["import ", "from "]) && !t.ends_with([';', '{', '\'', '"']) && !t.contains(" from ") {
+            add("python", if t.contains(" import ") { 4 } else { 1 });
+        }
+        if starts(&["int ", "char ", "float ", "double ", "unsigned ", "bool "]) && t.ends_with([';', '{', ')']) {
+            add("cpp", 1);
+        }
+        if t.ends_with('{')
+            && (t.starts_with("func ") && !t.contains("->") && !t.contains(": ")
+                || starts(&["if ", "for ", "switch "]) && !t.contains('(') && l.starts_with('\t'))
+        {
+            add("go", 4);
+        }
+        // from, import, export: the name of a module in quotes
+        if (starts(&["import ", "} from "]) || t.contains(" from ")) && t.trim_end_matches(';').ends_with(['\'', '"']) {
+            add("javascript", 4);
+        }
+        // `Type name = value;`, `Type name;`, `for (Type name : all)`
+        let mut w = t.trim_start_matches("for (").split(' ');
+        if let (Some(a), Some(b), c) = (w.next(), w.next(), w.next())
+            && a.starts_with(|c: char| c.is_ascii_uppercase())
+            && a.chars().all(|c| c.is_alphanumeric() || "<>[]._,?".contains(c))
+            && b.starts_with(|c: char| c.is_ascii_lowercase())
+            && (c == Some("=") || c == Some(":") || c.is_none() && b.ends_with(';'))
+        {
+            add("java", 4);
+        }
+        // `X => value,` of a match
+        if let Some((a, b)) = t.split_once(" => ")
+            && !a.ends_with(')')
+            && (b.ends_with([',', '{']))
+            && (a.contains("::") || a.starts_with(['"', '\'', '_']) || a.bytes().all(|c| c.is_ascii_digit() || b" |".contains(&c)))
+        {
             add("rust", 4);
         }
-        add("rust", has(&["&mut ", "&self", "println!", ".unwrap()", "Some(", "&str", "Vec<", "-> Result", "match "]) * 2);
-        if starts(&["def ", "elif ", "except", "from ", "import ", "with ", "print(", "@"]) && !t.ends_with(';') || t.starts_with("class ") && t.ends_with(':')
-        {
-            add("python", 3);
+        // `Type::Name` is rare in C++, where a name before :: is that of a namespace
+        if let Some(n) = t.find("::").filter(|_| !t.contains("std::")) {
+            let word = t[..n].rsplit(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("");
+            add("rust", if word.starts_with(|c: char| c.is_ascii_uppercase()) { 3 } else { 1 });
         }
-        if t.ends_with(':') && starts(&["if ", "for ", "while ", "else", "try", "def ", "with "]) {
-            add("python", 3);
+        if t.contains("self.") && (t.ends_with([';', '{']) || t.contains("&self.")) {
+            add("rust", 3);
         }
-        add("python", has(&["self.", "None", "True", "False", " not in ", "__"]));
-        if starts(&["#include", "#define", "#if", "#endif", "#pragma", "typedef ", "template", "namespace ", "struct ", "LLAMA_API", "extern ", "static "]) {
-            add("cpp", 3);
+        if t.starts_with("let ") && t.ends_with(';') || t.starts_with("for ") && t.contains(" in ") && t.ends_with('{') {
+            add("rust", 2);
         }
-        add("cpp", has(&["std::", "->", "size_t", "int32_t", "uint", "nullptr", "NULL", "const char", "void ", "int ", "::", "bool ", "float "]));
-        if t.contains("_t ") && t.ends_with([';', '{', ',', ')']) || starts(&["for (int ", "for (auto", "for (size_t"]) {
-            add("cpp", 2);
+        let shell = t.trim_start_matches("$ ");
+        let first = shell.split(' ').next().unwrap_or("");
+        let assigns = shell[first.len()..].trim_start().starts_with(['=', ':', '(', '{']);
+        if COMMANDS.contains(&first) && !assigns && !t.ends_with([';', '{', ',']) || first.starts_with("./") || first.ends_with(".sh") {
+            add("bash", if ["export", "set", "find", "source", "go", "node", "make"].contains(&first) { 2 } else { 4 });
         }
-        if starts(&["int ", "void ", "bool ", "char ", "float ", "double ", "unsigned ", "auto ", "size_t "]) && t.ends_with([';', '{', ')']) {
-            add("cpp", 3);
+        if t.contains("${") {
+            add(if t.contains('`') { "javascript" } else { "bash" }, 2);
         }
-        if starts(&["const ", "function ", "export ", "import {", "async function", "let ", "var "]) {
-            add("javascript", 2);
-        }
-        add("javascript", has(&["=> ", "===", "console.log", "await ", "require(", "undefined", "document."]) * 2);
-        if starts(&["func ", "package ", "type ", "defer ", "import ("]) {
-            add("go", 3);
-        }
-        add("go", has(&[" := ", "err != nil", "fmt.", "chan "]) * 3);
-        let first = t.trim_start_matches("$ ").split(' ').next().unwrap_or("");
-        if COMMANDS.contains(&first) || t.starts_with("$ ") || first.starts_with("./") || t.starts_with("#!/bin") || first.ends_with(".sh") {
+        if ["fi", "done", "esac"].contains(&t) {
             add("bash", 4);
         }
-        add("bash", has(&[" --", " && ", "$(", "${", " | "]));
-        if t.starts_with('"') && t.contains("\":") {
-            add("json", 4);
+        // only values that JSON has: the others have names and calls there
+        if t.starts_with('"')
+            && let Some((_, v)) = t.split_once("\":")
+        {
+            let v = v.trim().trim_end_matches(',');
+            let fits = v.starts_with(['"', '[', '{']) && !v.contains("\")") || v.parse::<f64>().is_ok() || ["true", "false", "null", ""].contains(&v);
+            add("json", if fits { 4 } else { 1 });
         }
-        if t.starts_with('<') && t.ends_with('>') {
-            add("html", 3);
+        if t.starts_with("- ") && !t.ends_with([';', '.', ',']) && l.starts_with(' ') {
+            add("yaml", 1);
+            mapped += 1;
         }
-        if starts(&["SELECT ", "INSERT ", "UPDATE ", "CREATE TABLE", "ALTER ", "WHERE ", "FROM ", "select "]) {
-            add("sql", 3);
+        if t.starts_with('<') && t[1..].starts_with(|c: char| c.is_ascii_alphabetic() || "/!?".contains(c)) && (t.ends_with('>') || t.contains("=\"")) {
+            add("html", 4);
         }
-        if starts(&["public ", "private ", "protected ", "@Override", "package ", "fun ", "val "]) {
-            add("java", 2);
+        if is_asm(t) || t.contains(", $zero") || t.contains("($sp)") || t.contains(", [sp") {
+            add("asm", 6);
         }
-        add("java", has(&["System.out", "new ", "String "]));
-        let key = t.trim_start_matches("- ").split(':').next().unwrap_or("");
-        if key.len() < t.len() && !key.is_empty() && !t.ends_with([';', '{', ',']) && key.chars().all(|c| c.is_alphanumeric() || "_-".contains(c)) {
-            add("yaml", 2);
+        if t.starts_with('[') && t.ends_with(']') && !t.contains([',', '(', ' ']) && t.len() > 3 && !t[1..].starts_with(|c: char| c.is_ascii_digit()) {
+            add("toml", 5);
         }
-        if starts(&["@@ ", "diff --git", "+++ ", "--- a/"]) {
-            add("diff", 8);
+        if let Some((k, mark, v)) = setting(t.trim_start_matches("- ")) {
+            mapped += 1;
+            let value = v.starts_with(['"', '\'', '[', '{']) || ["true", "false"].contains(&v) || v.parse::<f64>().is_ok();
+            match mark {
+                '=' if value && !v.ends_with([';', '{', '(', ',']) && !t.ends_with('(') => add("toml", 2),
+                ':' if v.ends_with(';') && !k.contains('.') && !v.contains(['(', '"']) && k.chars().all(|c| c.is_ascii_lowercase() || c == '-') => {
+                    add("css", 4)
+                }
+                ':' if !t.ends_with([';', '{', ',', '(']) && !k.starts_with('"') && (v.is_empty() || t[k.len()..].starts_with(": ")) => add("yaml", 2),
+                _ => {}
+            }
         }
-        if starts(&["theorem ", "lemma ", "example ", "by ", "import Mathlib"]) {
-            add("lean", 4);
+        if t.ends_with('{') && t.starts_with(['.', '#', ':']) && !t.contains('(') && !t.starts_with("#[") {
+            add("css", 4);
         }
     }
-    let best = *n.iter().max_by_key(|x| x.1)?;
+    let of = |n: &[(&str, i32)], l: &str| n.iter().find(|x| x.0 == l).map_or(0, |x| x.1);
+    // what is more than another language: its signs count for both
+    let (js, java) = (of(&n, "javascript"), of(&n, "java"));
+    let ts = of(&n, "typescript");
+    if ts > 3 {
+        n.iter_mut().filter(|x| x.0 == "typescript").for_each(|x| x.1 += js);
+    } else if js > 0 {
+        n.iter_mut().filter(|x| x.0 == "javascript").for_each(|x| x.1 += ts);
+    }
+    for x in n.iter_mut() {
+        // the end of the lines tells two groups apart
+        if ends > 1 && !SEMICOLONS.contains(&x.0) || ends == 0 && all > 7 && ["java", "cpp", "css"].contains(&x.0) {
+            x.1 /= 2;
+        }
+        // names of settings are everywhere, also in code and in texts
+        if ["yaml", "toml"].contains(&x.0) && mapped * 3 < all * 2 {
+            x.1 /= 3;
+        }
+        if x.0 == "gradle" {
+            x.1 += java / 2;
+        }
+    }
+    // the first of the best
+    let best = n.iter().copied().reduce(|a, b| if b.1 > a.1 { b } else { a }).unwrap_or(("", 0));
     match best {
-        // key: value is everywhere, also in texts
-        ("yaml", p) if p < 6 || looks > 0 => (looks > 0).then(|| code::named("?")).flatten(),
-        (l, p) if p >= 3 => code::named(l),
-        _ if looks > 0 => code::named("?"),
+        ("yaml", p) if p < 6 || looks > all / 2 => (looks * 3 > all).then(|| code::named("?")).flatten(),
+        (l, p) if p >= 4 && (looks > 0 || p > 7) => code::named(l),
+        // some single line in an output can always look like code
+        _ if looks * 3 > all => code::named("?"),
         _ => None,
     }
 }
@@ -330,6 +654,10 @@ mod tests {
             "LLAMA_API void llama_free(struct llama_context * ctx);",
             "const t = (x) => x.text;",
             "    parser.add_argument('--x',",
+            "if [ \"$DRY\" = 1 ]; then",
+            "if ! ok; then echo no >&2; exit 1; fi",
+            "  --dry) DRY=1 ;;",
+            "fi",
         ] {
             assert!(matches!(line(l), Code | SureCode), "{l}: {:?}", line(l));
         }
@@ -367,8 +695,46 @@ mod tests {
             "for (uint32_t i = 0; i < cells.size(); ++i) {\n    if (cells.is_empty(i)) { continue; } // don't count\n    used++;\n}\n\nSo it counts the used ones.\n\n```\ndef used(cells):\n    return sum(1 for c in cells if c)\n",
             "cpp",
         );
+        is("no_request() {\n  curl -s x | y\n}\nif [ -e a ]; then\n  one 12\nfi", "bash");
         is("cmake -B build\ncmake --build build", "bash");
         is("\"a\": 1,\n\"b\": 2", "json");
+        is("  - tools.open({\n    title?: string,\n  }): Promise<{\n    id: string,", "typescript");
         assert!(lang("just some words\nand more of them").is_none());
+    }
+
+    /// How often the guess is right: LLAMATOP_SNIPS is a file with a line `["rust", "text"]` for each piece.
+    #[test]
+    #[ignore]
+    fn known_pieces() {
+        use std::collections::BTreeMap;
+        let Ok(p) = std::env::var("LLAMATOP_SNIPS") else { return };
+        // languages that share their colours
+        let entry = |n: &str| code::named(n).map_or("none", |l| l.0.name());
+        #[allow(clippy::type_complexity)]
+        let mut m: BTreeMap<&str, (usize, usize, BTreeMap<&str, (usize, String)>)> = BTreeMap::new();
+        for l in std::fs::read_to_string(p).unwrap().lines() {
+            let (name, text): (String, String) = serde_json::from_str(l).unwrap();
+            let g = lang(&text).map_or("text", |g| g.1);
+            let want = entry(&name);
+            let x = m.entry(code::named(&name).map_or("none", |n| n.1)).or_default();
+            x.0 += 1;
+            if entry(g) == want {
+                x.1 += 1;
+            } else {
+                x.2.entry(g).or_insert((0, text)).0 += 1;
+            }
+        }
+        for (l, (all, ok, no)) in m {
+            let mut no: Vec<_> = no.into_iter().collect();
+            no.sort_by_key(|x| std::cmp::Reverse(x.1.0));
+            println!(
+                "{l:<11} {:>5.1} % of {all}   {}",
+                100.0 * ok as f64 / all as f64,
+                no.iter().map(|x| format!("{} {}", x.0, x.1.0)).collect::<Vec<_>>().join(", ")
+            );
+            if std::env::var("LLAMATOP_SHOW").is_ok_and(|s| s == l) {
+                no.iter().for_each(|x| println!("----- {}\n{}", x.0, x.1.1));
+            }
+        }
     }
 }

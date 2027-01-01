@@ -14,6 +14,8 @@ use std::sync::Arc;
 const AROUND: usize = 2;
 /// a bigger change is not compared line by line
 const MOST: usize = 250_000;
+/// no file has a line with this number, but a model can write anything
+const MOST_LINES: usize = 10_000_000;
 
 type Text = BTreeMap<usize, String>;
 
@@ -80,9 +82,11 @@ impl Files {
         let path = get(&["path", "file_path", "filePath", "filepath", "target_file", "file"]).unwrap_or("").to_string();
         // what an edit made of the files that were known before
         let mut made: Vec<File> = vec![];
+        let mut names: Vec<String> = vec![];
         if let Some(input) = get(&["input", "patch"]) {
             let lines: Vec<&str> = input.split('\n').collect();
             for s in sections(&lines) {
+                names.push(s.path.clone());
                 if let Some(f) = self.find(&s.path, &s.tag) {
                     made.push(File { path: s.path.clone(), tag: String::new(), lines: Arc::new(s.apply(&f.lines)) });
                 }
@@ -91,7 +95,7 @@ impl Files {
         // rows with numbers, below the name of their file
         let (mut now, mut rows): (Option<(String, String)>, Text) = (None, Text::new());
         for l in text.lines() {
-            if let Some((p, t)) = header(l) {
+            if let Some((p, t)) = header(l).or_else(|| names.iter().find(|p| l.strip_suffix(':') == Some(p)).map(|p| (p.as_str(), ""))) {
                 self.keep(now.take(), std::mem::take(&mut rows), &made);
                 now = Some((p.to_string(), t.to_string()));
             } else if let Some((n, l)) = numbered(l, now.is_some()) {
@@ -132,7 +136,11 @@ impl Files {
         let Some((path, tag)) = name.filter(|_| !rows.is_empty()) else { return };
         // the numbers of an edit can be a guess: only good if it says the same as the result
         let fits = |t: &Text| rows.iter().all(|(n, l)| t.get(n).is_none_or(|o| o == l || l.ends_with('…')));
-        let known = self.seen.iter().rposition(|f| f.tag == tag && base(&f.path) == base(&path));
+        let known = match tag.is_empty() {
+            // only the path tells: an older version is no good
+            true => self.seen.iter().rposition(|f| same_path(&f.path, &path)).filter(|i| fits(&self.seen[*i].lines)),
+            false => self.seen.iter().rposition(|f| f.tag == tag && base(&f.path) == base(&path)),
+        };
         let mut lines = match known {
             Some(i) => self.seen.remove(i).lines,
             None => made.iter().find(|f| base(&f.path) == base(&path) && fits(&f.lines)).map_or(Default::default(), |f| f.lines.clone()),
@@ -148,15 +156,28 @@ pub const NEW: [&str; 6] = ["new_string", "new_text", "newText", "newString", "n
 
 /// "12:text" as oh-my-pi writes it, or "   12→text" and "12<tab>text" of others.
 fn numbered(l: &str, colon: bool) -> Option<(usize, &str)> {
-    let s = l.trim_start_matches([' ', '*', '>']);
+    // of a change only what is there now. Two letters can stand behind the number
+    let s = l.trim_start_matches([' ', '*', '>', '+']);
+    if let Some((k, t)) = s.split_once('|').filter(|x| x.0.len() > 2 && x.0.is_ascii())
+        && let (n, a) = k.split_at(k.len() - 2)
+        && a.bytes().all(|c| c.is_ascii_lowercase())
+        && n.len() < 8
+        && let Ok(n) = n.parse()
+    {
+        return (t != "...").then_some((n, t));
+    }
     let n = s.find(|c: char| !c.is_ascii_digit()).filter(|&n| (1..8).contains(&n))?;
     let mark = s[n..].chars().next().filter(|&c| matches!(c, '→' | '\t' | '│' | '|') || c == ':' && colon)?;
     Some((s[..n].parse().ok()?, &s[n + mark.len_utf8()..]))
 }
 
-/// "[path#A1B2]"
+/// "[path#A1B2]" or "§path"
 fn header(l: &str) -> Option<(&str, &str)> {
     let s = l.trim_end();
+    // a form without a name for the version
+    if let Some(p) = s.strip_prefix('§') {
+        return (!p.is_empty()).then_some((p, ""));
+    }
     let s = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')).or_else(|| s.strip_prefix('¶'))?;
     let (path, tag) = s.rsplit_once('#')?;
     let ok = !path.is_empty() && (2..=8).contains(&tag.len()) && tag.bytes().all(|b| b.is_ascii_alphanumeric());
@@ -239,14 +260,16 @@ struct Section {
 fn op(l: &str) -> Option<(Op, Option<&str>)> {
     let l = l.trim();
     // an early form: only the numbers
-    if let Some((a, b)) = l.split_once(' ').and_then(|(a, b)| Some((a.parse().ok()?, b.parse::<usize>().ok()?))) {
+    if let Some((a, b)) =
+        l.split_once(' ').and_then(|(a, b)| Some((a.parse().ok()?, b.parse::<usize>().ok()?))).filter(|(a, b): &(usize, usize)| *a.max(b) < MOST_LINES)
+    {
         return Some((Op::Lines(a, b.max(a) + 1), None));
     }
     let (l, name) = l.split_once(" @").map_or((l, None), |(l, n)| (l, Some(n.trim_end_matches(':'))));
     let word = l.split([' ', '.', ':']).next()?;
     let rest = &l[word.len()..];
     let up = rest.to_ascii_uppercase();
-    let mut n = rest.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse::<usize>().ok());
+    let mut n = rest.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse::<usize>().ok()).filter(|n| *n < MOST_LINES);
     let (a, b) = (n.next(), n.next());
     let to = |a: usize| b.unwrap_or(a).max(a) + 1;
     let block = up.contains("BLK") || up.contains("BLOCK") || up.trim_end_matches(':').ends_with('*');
@@ -275,6 +298,30 @@ fn op(l: &str) -> Option<(Op, Option<&str>)> {
     Some((op, name))
 }
 
+/// `≔3ab..5cd` puts the lines below it in the place of 3 to 5, `»3ab` and `«3ab` put them after and before 3.
+fn sign_op(l: &str) -> Option<Op> {
+    let l = l.trim_end();
+    let mark = l.chars().next().filter(|c| "≔»«".contains(*c))?;
+    let r = &l[mark.len_utf8()..];
+    // the number, and two letters that stand for what is in the line
+    let line = |s: &str| {
+        let n = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        let ok = s[n..].is_empty() || s.len() == n + 2 && s[n..].bytes().all(|c| c.is_ascii_lowercase());
+        s[..n].parse::<usize>().ok().filter(|n| ok && *n < MOST_LINES)
+    };
+    match (mark, r) {
+        ('≔', _) => {
+            let (a, b) = r.split_once("..").unwrap_or((r, r));
+            let (a, b) = (line(a)?, line(b)?);
+            Some(Op::Lines(a, b.max(a) + 1))
+        }
+        ('»', "BOF") | ('«', "BOF") => Some(Op::Lines(1, 1)),
+        (_, "EOF") => Some(Op::End),
+        ('»', _) => line(r).map(|n| Op::Lines(n + 1, n + 1)),
+        _ => line(r).map(|n| Op::Lines(n, n)),
+    }
+}
+
 fn sections(input: &[&str]) -> Vec<Section> {
     let mut out: Vec<Section> = vec![];
     for (i, l) in input.iter().enumerate() {
@@ -283,6 +330,18 @@ fn sections(input: &[&str]) -> Vec<Section> {
             continue;
         }
         let Some(s) = out.last_mut() else { continue };
+        // here the new lines have no mark
+        if input[s.at].starts_with('§') {
+            if let Some(op) = sign_op(l) {
+                s.hunks.push(Hunk { op, at: i, from: None, body: vec![] });
+            } else if let Some(h) = s.hunks.last_mut()
+                // the line break at the end is no line
+                && !(l.is_empty() && i + 1 == input.len())
+            {
+                h.body.push((i, 0, l.to_string()));
+            }
+            continue;
+        }
         if let Some(t) = l.strip_prefix('+') {
             if let Some(h) = s.hunks.last_mut() {
                 h.body.push((i, 1, t.to_string()));
@@ -531,8 +590,8 @@ pub fn patch(input: &[&str], closed: bool, files: &Files) -> Option<Vec<Line>> {
     }
     if header(l).is_none() {
         // the name of the file is just being written
-        return (!closed && first + 1 == input.len() && l.starts_with(['[', '¶']))
-            .then(|| vec![Line::new(Sign::File, None, l.trim_matches(['[', '¶']), (first, 0), false)]);
+        return (!closed && first + 1 == input.len() && l.starts_with(['[', '¶', '§']))
+            .then(|| vec![Line::new(Sign::File, None, l.trim_matches(['[', '¶', '§']), (first, 0), false)]);
     }
     let all = sections(input);
     let mut out = vec![];
@@ -556,7 +615,7 @@ pub fn patch(input: &[&str], closed: bool, files: &Files) -> Option<Vec<Line>> {
             }
             out.extend((from..a).filter_map(|n| same(n, by, at)));
             let end = b.unwrap_or(a + 1).max(a);
-            let mut old: Vec<Line> = (a..end).filter_map(|n| Some(Line::new(Sign::Old, Some(n), known.get(&n)?.as_str(), at, false))).collect();
+            let mut old: Vec<Line> = known.range(a..end).map(|(&n, l)| Line::new(Sign::Old, Some(n), l.as_str(), at, false)).collect();
             let missing = end - a - old.len();
             let new: Vec<Line> = (h.body.iter().enumerate())
                 .map(|(i, (l, skip, t))| Line::new(Sign::New, Some((a + i).saturating_add_signed(by)), t.as_str(), (*l, *skip), true))
@@ -750,6 +809,31 @@ mod tests {
             patch(&s.split('\n').collect::<Vec<_>>(), false, &f);
         }
         assert!(patch(&["words"], true, &f).is_none());
+        for s in
+            ["[a.py#A1B2]\nPUT 1.=18446744073709551615:\n+x", "§a.py\n≔1..999999999999\nx", "[a.py#A1B2]\n5 18446744073709551615\n+x", "§a.py\n≔1..9999999\nx"]
+        {
+            patch(&s.split('\n').collect::<Vec<_>>(), true, &f);
+        }
+    }
+
+    #[test]
+    fn edits_with_signs() {
+        let read = " 1ab|def greet(name):\n 2cd|    msg = name\n 3ef|    print(msg)\n 4gh|greet(1)\n 5ij|end()";
+        let call = "edit {\"input\": \"§src/a.py\\n≔2cd..3ef\\n    print(name)\\n»5ij\\nmore()\\n\"}";
+        let mut f = Files::of(&msgs(&[("tool call", "read {\"path\": \"src/a.py\"}"), ("tool", read)]));
+        let of = |s: &str, f: &Files| shown(&patch(&s.split('\n').collect::<Vec<_>>(), true, f).unwrap());
+        assert_eq!(
+            of("§src/a.py\n≔2cd..3ef\n    print(name)\n»5ij\nmore()\n", &f),
+            ["src/a.py +2 -2", " 1|def greet(name):", "-2|    msg = name", "-3|    print(msg)", "+2|    print(name)", " 3|greet(1)", " 4|end()", "+5|more()"]
+        );
+        // what the tool answers has the new numbers
+        f.add("tool call", call);
+        f.add("tool", "src/a.py:\n 1ab|def greet(name):\n-2--|    msg = name\n-3--|    print(msg)\n+2xy|    print(name)\n 3gh|greet(1)\n 4cn|...");
+        assert_eq!(of("§src/a.py\n«5zz\nx = 1", &f), ["src/a.py +1 -0", " 3|greet(1)", " 4|end()", "+5|x = 1", " 6|more()"]);
+        for n in 0..30 {
+            let s: String = "§a.py\n≔1ab..2cd\ntext\n«EOF\n".chars().take(n).collect();
+            patch(&s.split('\n').collect::<Vec<_>>(), false, &f);
+        }
     }
 
     #[test]

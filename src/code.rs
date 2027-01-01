@@ -49,15 +49,15 @@ static LANGS: &[Lang] = &[
         "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type union unsafe use where while"),
     lang(&["python", "py", "python3", "pyi", "starlark", "bzl"], Kind::Code, &["#"], None, "\"'", &["\"\"\"", "'''"],
         "and as assert async await break case class continue def del elif else except False finally for from global if import in is lambda match None nonlocal not or pass raise return self True try while with yield"),
-    lang(&["javascript", "js", "jsx", "mjs", "cjs", "typescript", "ts", "tsx", "svelte", "vue"], Kind::Code, &["//"], C, "\"'", &["`"],
+    lang(&["javascript", "js", "jsx", "mjs", "cjs", "typescript", "ts", "tsx", "svelte", "vue", "qml"], Kind::Code, &["//"], C, "\"'", &["`"],
         "abstract any as async await boolean break case catch class const continue debugger declare default delete do else enum export extends false finally for from function get if implements import in instanceof interface keyof let namespace never new null number of private protected public readonly return set static string super switch this throw true try type typeof undefined unknown var void while yield"),
-    lang(&["c", "h", "cpp", "c++", "cc", "cxx", "hpp", "cuda", "cu", "metal", "glsl", "hlsl", "wgsl", "objc", "m", "mm", "arduino", "ino"], Kind::CharCode, &["//"], C, "\"", &[],
+    lang(&["c", "h", "cpp", "c++", "cc", "cxx", "hpp", "cuda", "cu", "metal", "glsl", "hlsl", "wgsl", "objc", "objectivec", "objective-c", "m", "mm", "arduino", "ino"], Kind::CharCode, &["//"], C, "\"", &[],
         "alignas auto bool break case catch char class concept const constexpr continue decltype default delete do double else enum explicit export extern false final float for friend goto if inline int long mutable namespace new noexcept nullptr operator override private protected public register requires return short signed sizeof static struct switch template this throw true try typedef typename union unsigned using virtual void volatile while NULL #include #define #if #ifdef #ifndef #else #elif #endif #pragma"),
     lang(&["go", "golang"], Kind::CharCode, &["//"], C, "\"", &["`"],
         "any bool break byte case chan const continue default defer else error fallthrough false for func go goto if import int interface iota map nil package range return rune select string struct switch true type var"),
     lang(&["java", "kotlin", "kt", "kts", "scala", "groovy", "gradle", "csharp", "cs", "c#", "dart", "swift", "solidity", "sol"], Kind::CharCode, &["//"], C, "\"", &["\"\"\""],
         "abstract actor as assert async await base bool boolean break by byte case catch char class companion const continue data def default defer do double else enum event extends extension false final finally float for foreach fun func get guard if implements import in init inline inout int interface internal is lateinit lazy let long mutating namespace new nil null object open operator out override package private protected protocol public readonly record return sealed self set short static string struct super suspend switch synchronized this throw throws trait true try typealias using val var virtual void volatile when where while with yield"),
-    lang(&["bash", "sh", "shell", "zsh", "fish", "console", "shell-session", "terminal", "dockerfile", "docker", "containerfile", "makefile", "make", "mk", "powershell", "ps1", "pwsh", "just"], Kind::Shell, &["#"], None, "", &["\"", "'"],
+    lang(&["bash", "sh", "shell", "zsh", "fish", "console", "shell-session", "terminal", "dockerfile", "docker", "containerfile", "makefile", "make", "mk", "powershell", "ps1", "pwsh", "just", "cmake"], Kind::Shell, &["#"], None, "", &["\"", "'"],
         "alias break case continue do done echo elif else esac eval exec exit export false fi for function if in local read return set shift source sudo then trap true unset until while cd FROM RUN COPY ADD ENV ARG WORKDIR EXPOSE CMD ENTRYPOINT USER VOLUME LABEL"),
     lang(&["sql", "postgres", "postgresql", "mysql", "sqlite", "plsql"], Kind::Code, &["--"], C, "\"'", &[],
         "add all alter and as asc begin between by case check column commit constraint create cross default delete desc distinct drop else end exists foreign from full group having if in index inner insert into is join key left like limit not null offset on or order outer over partition primary references returning right rollback select set table then union unique update values view when where with"),
@@ -87,6 +87,10 @@ static LANGS: &[Lang] = &[
 ];
 
 impl Lang {
+    pub fn name(&self) -> &'static str {
+        self.names[0]
+    }
+
     /// Does `# words` mean a comment here, and not a heading?
     pub fn hash_comments(&self) -> bool {
         self.line.iter().any(|l| l.starts_with('#'))
@@ -214,11 +218,24 @@ pub fn colour(l: &Lang, s: &str, open: &mut Open, rest: Option<&str>) -> Vec<(us
             }
         }
     };
+    // what was open in a line of another language: a search finds lines of many files
+    if matches!(*open, Open::Text(n) if n >= l.long.len()) || *open == Open::Comment && l.block.is_none() {
+        *open = Open::No;
+    }
     // the end of something that began before `from`
     let until = |from: usize, end: &str| s[from..].find(end).map(|i| from + i + end.len());
     let mut i = 0;
     let lead = s.len() - s.trim_start().len();
     let mut in_tag = false;
+    // a line from the middle of a comment whose start is not here: ` * words`
+    if *open == Open::No && l.block == C {
+        let t = s[lead..].trim_end();
+        let words = t.strip_prefix("* ").map(str::trim_start).filter(|w| !w.ends_with(';') && w.contains(' ') || w.starts_with('@'));
+        if t == "*" || t == "*/" || words.is_some_and(|w| w.starts_with(|c: char| c.is_alphabetic() || "@`[<(".contains(c)) && !w.ends_with("*/")) {
+            add(0, s.len(), COMMENT);
+            return out;
+        }
+    }
     while i < s.len() {
         match *open {
             Open::Comment => {
@@ -444,6 +461,12 @@ mod tests {
         assert_eq!(find("c").unwrap().opening(" * the end\n */\nint x; /* y */"), Open::Comment);
         assert_eq!(find("py").unwrap().opening("some words of a text here\n\"\"\"\nx = 1"), Open::Text(0));
         assert_eq!(find("py").unwrap().opening("x = 1\ny = f(x)\n\"\"\"\nsome words of a text here"), Open::No);
+        // the middle of a comment, and a product over two lines
+        assert_eq!(get("java", "     * Gets the size of it", "x").0, COMMENT);
+        assert_eq!(get("c", "    * width;", "x").0, PLAIN);
+        let mut open = Open::Text(1);
+        colour(find("js").unwrap(), "x = 1", &mut open, None);
+        assert_eq!(open, Open::No);
         assert_eq!(find("12:40:src/main.rs").unwrap().names[0], "rust");
     }
 

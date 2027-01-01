@@ -59,7 +59,10 @@ llamatop --help                   # all options
 | `Ctrl-f` `Ctrl-b`, `PgDn` `PgUp` | scroll by a page |
 | `gg` `G`, `Home` `End` | go to the first or last line (on the Live tab `G` follows the text again) |
 | `{` `}` | Live tab: the message, thinking or answer before or after; Runs tab: the request before or after |
-| `Enter` | Runs tab: show the text of the request on the Live tab |
+| `Enter` | Live tab: give the chosen window all the room, and back; Runs tab: show the text of the request on the Live tab |
+| `.` `,` | Live tab: the next window, the one before |
+| `Ctrl-w`, then `h` `j` `k` `l` | Live tab: the window at this side; left of them is the tree |
+| `v` | Live tab: a window for each session, or one text with everything |
 | `[[` `]]` | Live tab: the request before or after |
 | `/`, then `n` `N` | Live tab: search, next and previous match; elsewhere: show only the log lines with this text |
 | `Esc` | end the search |
@@ -73,6 +76,7 @@ llamatop --help                   # all options
 | `S` | Live and Context tab: save the conversation as a Markdown file in `~/Documents/llamatop` (or `~/llamatop`) |
 | `a` | notifications on or off |
 | `f` | Live tab: formatted or plain text |
+| `x` | Live tab: show which rule made each row, and in yellow what looks wrong |
 | `i` | Live tab: load pictures from the web, until you quit |
 | `o` | Live tab: show or hide the outline |
 | `w` | Live tab: wrap long lines of code |
@@ -125,6 +129,8 @@ sudo setcap cap_net_raw=ep ~/.local/bin/llamatop-tap    # or ~/.cargo/bin/llamat
 Any program you run can start the helper, so it is limited: it takes the process id of a llama-server that you own, or of your SSH process
 with a tunnel and the port of that tunnel. It passes on only the packets of that address, and gives up the permission once its socket is open. The text stays in memory.
 
+- Several sessions at work at once, on one server or on several, have a window each. Their number and places follow the size of the terminal, and
+  those without a window have a line below.
 - Only for servers on this machine that you own or at the end of your SSH tunnel, and only plain HTTP.
 - A request that began before llamatop did is shown from that moment on, without its prompt.
 - The place in the prompt is an estimate, and only shown if one prompt is read at a time and the log is in reach.
@@ -265,11 +271,34 @@ that long to show up. `r` reads them at once.
 
 `/metrics` averages reset at each read. llamatop does not use those, but another reader of them would notice.
 
+## The text log
+
+Off until you run `llamatop log on`. From then on a running llamatop keeps the text that goes through the servers, without pictures.
+**That text can contain passwords and keys**, as the files and commands of your agents do. Only your user can read it.
+
+```sh
+llamatop log on 2G     # keep it, at most 2 GB (1 GB without a size); the oldest goes first
+llamatop log           # what is in it, and how small it is
+llamatop log off       # write no more
+llamatop log delete    # delete all of it
+llamatop gaps          # what the Live tab probably shows wrong
+```
+
+A program sends the whole conversation with each request, so each message is kept only once. 36,620 requests of an agent, 41 GB or
+772 million lines as they were sent, took 24 MB. New text is compressed quickly at first, and as well as possible once there are
+some MB of it and no model has worked for 5 minutes. If several llamatops run, one of them writes.
+
+The same text always looks the same, so the log does not hold how it was formatted: `llamatop gaps` works that out again and lists code that
+was shown as text, unknown languages, broken tool calls and more. `--show KIND` gives examples. It can also read session files of oh-my-pi, Pi
+and Claude Code: `llamatop gaps ~/.omp/agent/sessions`. To see what an update changes, run `gaps --save FILE` before and
+`gaps --against FILE` after it. On the Live tab `x` shows the rule behind each row.
+
 ## What it writes
 
 - `~/.local/share/llamatop/history.jsonl`: for each finished request the time, token counts and speeds, with the name of the model and the
   flags of the server, and the name of the program with the ids of its session and subagent. No text, no addresses, no folders, no keys. `--no-history` keeps it from being written or read.
 - `~/.local/share/llamatop/tunnels`: SSH host and port of each tunnel that led to a llama-server, to know it again while that is off.
+- `~/.local/share/llamatop/text/`: the [text log](#the-text-log), only after `llamatop log on`.
 - An add-on for oh-my-pi, Pi or Kilo, when you run `--connect`.
 - A conversation, when you press `S`. Only you can read the file.
 

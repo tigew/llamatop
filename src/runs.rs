@@ -2,16 +2,18 @@
 //! read, thought and wrote.
 
 use crate::context::from_row;
+use crate::live::program;
 use crate::logs::Req;
 use crate::tap::{End, Kind, Talk, Usage};
 use crate::tree::{Item, Pick, State, Tree};
-use crate::ui::{BAD, Bar, DIM, GEN, PROMPT, WARN, clock, count, draw_bar, dur, panel, position};
+use crate::ui::{BAD, Bar, DIM, GEN, PROMPT, WARN, clock, count, draw_bar, dur, fitted, panel, position, table_row, widths};
 use crate::who::{Who, title};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use unicode_width::UnicodeWidthStr;
 
 /// requests that are kept, as numbers and names
 const KEEP: usize = 3000;
@@ -491,8 +493,8 @@ impl Run<'_> {
 
     pub fn title(&self) -> String {
         match &self.steps[0] {
-            s if s.talk.is_none() => "from the log, without its text".into(),
-            s if s.msgs == 0 => "began before llamatop".into(),
+            s if s.talk.is_none() => "(only in the log)".into(),
+            s if s.msgs == 0 => "(began earlier)".into(),
             s if s.title.is_empty() => "without words".into(),
             s => s.title.clone(),
         }
@@ -602,7 +604,7 @@ pub fn draw(f: &mut Frame, a: Rect, book: &Book, names: &HashMap<String, String>
         } else {
             "\n No request yet. The requests that a program makes for one task are put together here."
         };
-        f.render_widget(Paragraph::new(t).fg(DIM).block(panel("Runs".bold())), a);
+        f.render_widget(Paragraph::new(t).fg(DIM).block(panel("Runs".bold(), a.width)), a);
         return Places::default();
     };
     let top = (runs.len() as u16 + 3).min((a.height * 2 / 5).max(5));
@@ -611,67 +613,70 @@ pub fn draw(f: &mut Frame, a: Rect, book: &Book, names: &HashMap<String, String>
 
     let vis = top.height.saturating_sub(3) as usize;
     let from = from_row(chosen, vis, runs.len());
-    let wide = a.width >= 120;
-    let time: u16 = if wide {
-        20
-    } else if a.width >= 100 {
-        12
-    } else {
-        0
+    // what the task is called needs room, so the others go if there is little
+    let server = if a.width >= 75 { names.values().map(|n| n.width() as u16).max().unwrap_or(0).min(16) } else { 0 };
+    let spare = a.width - if server > 0 { server + 2 } else { 0 };
+    let time: u16 = match spare {
+        130.. => 20,
+        100.. => 12,
+        _ => 0,
     };
+    let all: [(&str, u16); 11] = [
+        ("start", 8),
+        ("task", 1),
+        ("server", server),
+        ("program", if spare >= 130 { 12 } else { 0 }),
+        ("requests", 8),
+        ("tools", if a.width >= 100 { 5 } else { 0 }),
+        ("read", if a.width >= 65 { 7 } else { 0 }),
+        ("cached", if a.width >= 100 { 6 } else { 0 }),
+        ("written", if a.width >= 65 { 7 } else { 0 }),
+        ("took", 8),
+        (if time >= 19 { "where the time went" } else { "time" }, time),
+    ];
+    let there = |i: usize| all[i].1 > 0;
+    let w: Vec<Constraint> =
+        all.iter().enumerate().filter(|c| there(c.0)).map(|(i, c)| if i == 1 { Constraint::Fill(1) } else { Constraint::Length(c.1) }).collect();
+    let room = widths(&w, 2, a.width.saturating_sub(2))[1];
     let rows = runs.iter().enumerate().skip(from).take(vis).map(|(i, r)| {
         let sum = |g: fn(&Usage) -> u64| r.steps.iter().map(|s| g(&s.usage)).sum::<u64>();
         let (cached, read) = (sum(|u| u.cached), sum(|u| u.read));
         let dash = |n: usize| if n == 0 { "–".to_string() } else { n.to_string() };
         let bad = r.steps.last().is_some_and(|s| s.failed);
-        let row = Row::new(vec![
+        // a server tells the numbers at the end of an answer
+        let known = read + cached > 0 || !r.running();
+        let num = |n: u64| if known { count(n) } else { "–".into() };
+        let cells = vec![
             Line::from(clock(r.start())),
-            Line::from(if r.steps[0].msgs > 0 && !r.steps[0].title.is_empty() { r.title().into() } else { r.title().fg(DIM) }),
-            names.get(&r.steps[0].place).cloned().unwrap_or_default().fg(if i == chosen { Color::Reset } else { DIM }).into(),
-            r.steps[0].from.clone().fg(if i == chosen { Color::Reset } else { DIM }).into(),
+            fitted(if r.steps[0].msgs > 0 && !r.steps[0].title.is_empty() { r.title().into() } else { r.title().fg(DIM) }, room),
+            names.get(&r.steps[0].place).cloned().unwrap_or_default().fg(DIM).into(),
+            fitted(program(&r.steps[0].who, &r.steps[0].from).to_string().fg(DIM), 12),
             r.steps.len().to_string().into(),
             dash(r.calls()).into(),
-            count(read).into(),
+            num(read).into(),
             (if cached + read > 0 { format!("{:.0}%", cached as f64 * 100.0 / (cached + read) as f64) } else { "–".into() }).into(),
-            count(sum(|u| u.wrote)).into(),
+            num(sum(|u| u.wrote)).into(),
             Line::from(match (r.running(), bad) {
                 (true, _) => dur(now - r.start()).fg(GEN).bold(),
                 (_, true) => format!("{} ✖", dur(r.end(now) - r.start())).fg(BAD),
                 _ => dur(r.end(now) - r.start()).into(),
             }),
             Line::from(shares(&r.spent(now), time as usize).into_iter().map(|s| s.not_reversed()).collect::<Vec<_>>()),
-        ]);
-        if i == chosen { row.style(Style::new().reversed()) } else { row }
+        ];
+        table_row(cells.into_iter().enumerate().filter(|c| there(c.0)).map(|c| c.1).collect(), i == chosen)
     });
-    let server = names.values().map(|n| n.chars().count() as u16).max().unwrap_or(0).min(if a.width >= 90 { 16 } else { 0 });
-    let w = [8, 0, server, if wide { 12 } else { 0 }, 8, 5, 7, 6, 7, 8, time];
-    let w = w.iter().enumerate().map(|(i, &w)| if i == 1 { Constraint::Fill(1) } else { Constraint::Length(w) });
-    let head = Row::new([
-        "start",
-        "task",
-        if server > 0 { "server" } else { "" },
-        "program",
-        "requests",
-        "tools",
-        "read",
-        "cached",
-        "written",
-        "took",
-        if wide { "where the time went" } else { "time" },
-    ])
-    .fg(DIM);
+    let head = Row::new(all.iter().enumerate().filter(|c| there(c.0)).map(|c| c.1.0)).fg(DIM);
     let mut t = vec!["Runs".bold(), "  the requests of one task together".fg(DIM), position(from, vis, runs.len())];
     if !listens {
         t.push("  without the text of the Live tab: put together by time only".fg(WARN));
     }
-    f.render_widget(Table::new(rows, w).header(head).column_spacing(2).block(panel(t)), top);
+    f.render_widget(Table::new(rows, w).header(head).column_spacing(2).block(panel(t, top.width)), top);
     out.bar = draw_bar(f, top, 1, from, vis, runs.len());
     out.runs = (Rect::new(top.x, top.y + 2, top.width, vis as u16).intersection(top), from);
 
     // the chosen one
-    let mut t = vec!["Timeline".bold(), "  ".into(), r.title().chars().take(60).collect::<String>().into()];
-    t.push(format!("  {}", clock(r.start())).fg(DIM));
-    let b = panel(t);
+    let name = fitted(r.title(), (low.width as usize).saturating_sub(24)).to_string();
+    let b = panel(vec!["Timeline".bold(), "  ".into(), name.into(), format!("  {}", clock(r.start())).fg(DIM)], low.width);
     let inner = b.inner(low);
     f.render_widget(b, low);
     if inner.height < 4 || inner.width < 30 {
@@ -687,7 +692,7 @@ pub fn draw(f: &mut Frame, a: Rect, book: &Book, names: &HashMap<String, String>
     }
     let mut lines: Vec<Line> = vec![l.into()];
     if r.calls() > 0 {
-        lines.push(Line::from(vec![" tools  ".fg(DIM), r.tools().into()]));
+        lines.push(fitted(vec![" tools  ".fg(DIM), r.tools().into()], inner.width as usize));
     }
 
     let (from_t, to_t) = (r.start(), r.end(now).max(r.start() + 0.1));
@@ -722,17 +727,24 @@ pub fn draw(f: &mut Frame, a: Rect, book: &Book, names: &HashMap<String, String>
         let took = s.end.unwrap_or(now) - s.start;
         let does = match (&s.calls[..], s.end) {
             _ if s.failed => "failed".into(),
-            ([], None) => "…".into(),
+            ([], None) => "working".into(),
             ([], _) if s.talk.is_none() => format!("task {}", s.task.unwrap_or(0)),
             ([], _) => "answer".into(),
             (c, _) => c.join(" "),
         };
         let text = if label > 40 {
-            format!(" {:>3} {} {:>7} {:>6} {}", i + 1, clock(s.start), dur(took), count(s.usage.wrote), does)
+            format!(
+                " {:>3} {} {:>7} {:>6} {}",
+                i + 1,
+                clock(s.start),
+                dur(took),
+                if s.end.is_none() && s.usage.wrote == 0 { "–".into() } else { count(s.usage.wrote) },
+                does
+            )
         } else {
             format!(" {:>3} {:>7} {}", i + 1, dur(took), does)
         };
-        let text = format!("{:<label$}", text.chars().take(label).collect::<String>());
+        let text = format!("{:<label$}", fitted(text, label).to_string());
         let mut v = vec![if i == nth { text.reversed() } else { text.fg(if s.failed { BAD } else { Color::Reset }) }, " ".into()];
         v.extend(bar(&s.spans(now), from_t, to_t, w));
         lines.push(v.into());
@@ -749,13 +761,14 @@ pub fn draw(f: &mut Frame, a: Rect, book: &Book, names: &HashMap<String, String>
     }
     let u = &at.usage;
     if u.read + u.cached + u.wrote > 0 {
-        l.push(format!("  {} from the cache, {} read, {} written", count(u.cached), count(u.read), count(u.wrote)).fg(DIM));
+        l.push(format!("{} from the cache, {} read, {} written", count(u.cached), count(u.read), count(u.wrote)).fg(DIM));
     }
     if let Some(o) = book.blocker(at, now) {
-        let who = book.put_together(|s| s.run == o.run).first().map_or(String::new(), |x| x.title().chars().take(40).collect());
-        l.push(format!("  waited for \"{who}\"").fg(BAD));
+        let who = book.put_together(|s| s.run == o.run).first().map_or(String::new(), |x| x.title());
+        // without the gap that the last one leaves
+        l.push(format!("waited for {who}").fg(BAD));
     }
-    lines.push(l.into());
+    lines.push(fitted(l, inner.width as usize));
     f.render_widget(Paragraph::new(lines), inner);
     out
 }
